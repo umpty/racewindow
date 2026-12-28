@@ -90,6 +90,8 @@ def main() -> None:
     wrong = 0
     names = [*EXPECTATIONS, "pay"]
     with lab() as certificates:
+        app = compose("port", "many", "8000", certificates=certificates).strip().rpartition(":")[2]
+        wait(f"http://localhost:{app}")
         for title, (service, port, scheme, http, repaired) in SERVERS.items():
             if options.group and title not in GROUPS[options.group]:
                 continue
