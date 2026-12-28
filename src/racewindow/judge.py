@@ -18,9 +18,8 @@ ONE_BY_ONE = "the server handled the probes one after another"
 SHORT_PROBE = "the probe does not wait long enough in the application to prove anything"
 DOOR = "the racing requests share something that the probe does not send"
 KEY = "all racing requests share one idempotency key, and only one reaches the action"
-UNCHANGED = (
-    "the requests changed nothing that after compares, so nothing shows that they did anything"
-)
+UNCHANGED_ROUND = "the requests changed nothing that after compares"
+UNCHANGED = f"{UNCHANGED_ROUND}, so nothing shows that they did anything"
 UNANSWERED_PROBE = "the server did not answer every probe when they came together"
 HINTS = {
     UNANSWERED_PROBE: "look at the number of workers or threads, and at timeout in the file",
@@ -30,7 +29,13 @@ HINTS = {
     DOOR: "a lock on it, such as the session file of PHP, would make the requests wait for each "
     "other and the probe would not show it: give the probe the same, or each request its own",
     KEY: "give each request a key of its own, such as {unique}-{n}",
-    UNCHANGED: "look at what the requests answer: maybe a field is misspelled or refused",
+    UNCHANGED_ROUND: "look at what the requests answer: a field may be misspelled, or the "
+    "application refuses with a 200 and a message, or the work goes on after the answer: see wait",
+    "nothing says that the rule under test does that": "a limit in front of the application "
+    "refuses too, and only you know which one this is: name the status of the rule in the race "
+    "request with refused",
+    "which no refused in the file names": "something else than the rule refused them, "
+    "perhaps a limit in front of the application",
     SHORT_PROBE: "let it wait 200 ms longer than the other requests take",
 }
 
@@ -69,6 +74,12 @@ class Round:
     arrived: float | None = None
     """Seconds in which they reached the application by its own clock."""
     differences: tuple[Difference, ...] = ()
+    unchanged: bool = False
+    """After the requests the values that after compares were what they were before."""
+    unnamed: tuple[int, ...] = ()
+    """Statuses of refusals that nothing in the file calls the rule under test."""
+    stray: tuple[int, ...] = ()
+    """Statuses that are neither accepted nor the refusal that the file names."""
 
     @property
     def is_broken(self) -> bool:
@@ -77,7 +88,9 @@ class Round:
     @property
     def is_unclear(self) -> bool:
         """The state is wrong, and something else than a race can be the reason."""
-        return bool(self.differences) and (self.accepted == 0 or self.unanswered > 0)
+        return bool(self.differences) and (
+            self.accepted == 0 or self.unanswered > 0 or self.unchanged
+        )
 
     @property
     def flaw(self) -> str | None:
@@ -86,6 +99,26 @@ class Round:
             return "a request got no complete answer"
         if self.accepted == 0:
             return "no request was accepted"
+        return self.not_treated or self.not_together
+
+    @property
+    def not_treated(self) -> str | None:
+        """Why the action may not have been what answered."""
+        if self.unchanged:
+            return UNCHANGED_ROUND
+        if self.stray:
+            return (
+                f"requests were answered {listed(self.stray)}, which no refused in the file names"
+            )
+        if self.unnamed:
+            return (
+                f"requests were answered {listed(self.unnamed)}, and nothing says that the rule "
+                f"under test does that: refused = {min(self.unnamed)}"
+            )
+        return None
+
+    @property
+    def not_together(self) -> str | None:
         if self.together < 2:  # noqa: PLR2004 - two make a race
             if self.limited:
                 return "all but one request came back with 429, 502, 503 or 504"
@@ -93,6 +126,10 @@ class Round:
         if self.handled is not None and self.handled < 2:  # noqa: PLR2004 - two make a race
             return "the server handled the requests one after another"
         return None
+
+
+def listed(statuses: Iterable[int]) -> str:
+    return " and ".join(map(str, sorted(set(statuses))))
 
 
 @dataclass(frozen=True, slots=True)
@@ -244,7 +281,7 @@ def judge(facts: Facts) -> Result:
 
 
 def hint(reason: str) -> str:
-    return next((advice for flaw, advice in HINTS.items() if reason.startswith(flaw)), "")
+    return next((advice for flaw, advice in HINTS.items() if flaw in reason), "")
 
 
 def missing(facts: Facts, flaws: Counter[str]) -> str:

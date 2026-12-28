@@ -12,7 +12,7 @@ SCRIPT = Path(sys.executable).with_name("racewindow")
 CASE = """
 [case.{name}]
 before = {{ request = "POST /new", save = "id" }}
-race = {{ request = "POST /{kind}/{name}", body = "id={{id}}", times = 20 }}
+race = {{ request = "POST /{kind}/{name}", body = "id={{id}}", refused = 409, times = 20 }}
 after = {{ request = "GET /state?id={{id}}", expect = "{expect}" }}
 """
 PROBE = 'probe = { request = "GET /wait" }\n'
@@ -34,8 +34,8 @@ def pay(kind: str = "faulty") -> str:
 [case.pay]
 before = {{ request = "POST /new", save = "id" }}
 race = [
-  {{ request = "POST /{kind}/add", body = "id={{id}}", times = 10 }},
-  {{ request = "POST /{kind}/pay", body = "id={{id}}" }},
+  {{ request = "POST /{kind}/add", body = "id={{id}}", refused = 409, times = 10 }},
+  {{ request = "POST /{kind}/pay", body = "id={{id}}", refused = 409 }},
 ]
 after = {{ request = "GET /state?id={{id}}", expect = "paid == total" }}
 """

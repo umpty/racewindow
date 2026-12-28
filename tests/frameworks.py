@@ -23,7 +23,7 @@ LIMITS = ["--cpus", "1", "--memory", "512m", "--pids-limit", "300"]
 CASE = """
 [case.coupon]
 {probe}before = {before}
-race = {{ request = "POST /{kind}/coupon", body = "id={{id}}", times = 20{headers} }}
+race = {{ request = "POST /{kind}/coupon", body = "id={{id}}", refused = 409, times = 20{headers} }}
 after = {{ request = "GET /state?id={{id}}", expect = "discount == 10" }}
 """
 NEW = '{ request = "POST /new", save = "id" }'
