@@ -41,7 +41,7 @@ coupon    BROKEN      discount is 30, expected 10 (3 of 20 accepted), in 7 of 50
 withdraw  held        50 rounds, 20 requests sent within 0.4 ms (median), at least 16 handled at once
 ```
 
-It goes by the state and not by the answers: twenty times `200` and one discount is fine, for example with an idempotency key.
+It goes by the state and not by the answers: twenty times `200` and one discount is fine, when the application answers a repeat with the first answer on purpose.
 
 To try it on a shop with six such faults:
 
@@ -68,13 +68,18 @@ A race is chance, so held never means safe. After 50 rounds a fault that shows i
 
 ### What makes it held
 
-A server that handles one request at a time never shows the fault, and neither does one that refuses everything. So a case is only held when all of this was seen:
+A server that handles one request at a time never shows the fault, neither does one that refuses everything, and neither does a lock in front of your code. So a case is only held when all of this was seen, and when one is missing the output says which:
 
 - One after another, the requests did what is expected and at least one was accepted. When that already goes wrong it is no matter of a race, and the output says so.
+- One after another, the requests changed a value that `after` compares. A misspelled field that the application answers with `200` and no action changes nothing.
+- `before` makes the same start twice. A state from an earlier round is an error of the case, exit 3, and never BROKEN.
 - At least two requests were under way at the same moment, each complete and not answered yet, and at least one was accepted. Rounds without that do not count, and are named.
 - The server handles more than one request at a time. That takes a `probe`: a request that waits 200 ms in your application. Twenty of them together have to be clearly faster than one after another.
+- The probe went through the same locks as the racing requests. Every cookie, `Authorization` and other header that all racing requests send alike has to be sent by the probe too, or the case is not tested.
+- The requests did not share one idempotency key. With a header such as `Idempotency-Key = "{unique}"` all twenty carry the same key and only one reaches the action: use `{unique}-{n}`.
+- Nothing came from a cache: an answer with an `Age` header is an error, and every request says `Cache-Control: no-cache`.
 
-Let the probe wait where your action waits, which is mostly the database: `SELECT pg_sleep(0.2)`. Let it go through the same door as the action, and when all racing requests send the same `Cookie` the probe has to send it too, or the case is not held. When a lock in front of your code, such as the session file of PHP, makes requests with one session wait for each other, only a probe with that session shows it. A probe can use the saved names of its case, so put it in the case:
+Let the probe wait where your action waits, which is mostly the database: `SELECT pg_sleep(0.2)`. A probe can use the saved names of its case, so put it in the case. Here PHP locks the session file, and only a probe with that session shows it:
 
 ```toml
 [case.coupon]
@@ -85,13 +90,17 @@ before = [
 ]
 race = { request = "POST /cart/coupon", body = "id={id}", headers = { Cookie = "PHPSESSID={sid}" }, times = 20 }
 after = { request = "GET /cart?id={id}", expect = "discount == 10" }
-``` Start the application for the test with as many workers or threads as in production: the development server of many frameworks has one.
+```
 
-Better than a probe is the clock of the application itself. When the answers to the racing requests have the header `Racewindow-Handled`, with the begin and the end in seconds, the output tells how close together the requests really reached your code, and only rounds in which it handled two at once count:
+Start the application for the test with as many workers or threads as in production: the development server of many frameworks has one.
+
+The clock of the application can only lower a verdict. When the answers to the racing requests have the header `Racewindow-Handled`, with the begin and the end in seconds, the output tells how close together the requests really reached your code, and when it shows that the application handled them one after another the case is not held. Read the body before you take `begin`: the headers arrive first and the end of the body is held back for a moment, so a clock taken earlier makes every request with a body overlap:
 
 ```python
 def times(app):
     def timed(environ, start_response):
+        length = int(environ.get("CONTENT_LENGTH") or 0)
+        environ["wsgi.input"] = io.BytesIO(environ["wsgi.input"].read(length))
         begin = time.time()
 
         def respond(status, headers, *rest):
@@ -204,7 +213,7 @@ The JSON document has `format`, `racewindow`, `target`, `address`, `http`, `star
 | `broken_in_turn` | Whether it already went wrong one after another |
 | `rounds_planned`, `rounds_run`, `rounds_counted`, `rounds_broken` | |
 | `sent_within_ms`, `arrived_within_ms` | Median, the second by the clock of the application |
-| `handled_at_once`, `evidence` | At least so many, known from `probe` or `times` |
+| `handled_at_once`, `evidence` | At least so many, known from `probe` |
 | `chance_not_excluded` | A fault that shows in a smaller part of the rounds may have been missed (95 percent) |
 | `rounds` | For each round `broken`, `unclear`, `found`, `not_counted`, `sent`, `accepted`, `unanswered`, `server_errors`, `limited`, `sent_within_ms`, `arrived_within_ms`, `under_way_at_once` and `handled_at_once` |
 

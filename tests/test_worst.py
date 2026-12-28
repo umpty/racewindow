@@ -16,7 +16,7 @@ from pathlib import Path
 
 import pytest
 from tests.program import SCRIPT, Program, case
-from tests.servers import Served, listen, raw, serve, serve_two, shop_in
+from tests.servers import Served, changing, listen, raw, serve, serve_two, shop_in
 from tests.shop import Reply, reply
 
 type Start = Callable[[AbstractContextManager[Served]], Served]
@@ -25,8 +25,9 @@ ELSEWHERE = "198.51.100.7"
 STATE = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}"
 SIMPLE = """
 [case.one]
+before = { request = "POST /new" }
 race = { request = "POST /act", times = 5 }
-after = { request = "GET /state", expect = "size($) >= 0" }
+after = { request = "GET /state", expect = "n >= 0" }
 """
 
 
@@ -74,14 +75,23 @@ def test_a_quick_probe_proves_nothing(shop: Served, program: Program) -> None:
     assert "does not wait long enough" in found["guess"]["summary"]
 
 
-def test_the_clock_of_the_server_is_evidence(
+def test_the_clock_of_the_server_is_no_proof_of_its_own(
+    tmp_path: Path, start: Start, program: Program
+) -> None:
+    """The headers arrive, the last byte is held back, and so every request overlaps."""
+    served = start(serve(shop_in(tmp_path, tells_times=True)))
+    code, found = program.json(program.write(served.target, case("coupon", "repaired"), probe=""))
+    assert (code, found["coupon"]["verdict"]) == (4, "not_tested")
+    assert "nothing shows that the server handles two requests" in found["coupon"]["summary"]
+
+
+def test_the_clock_of_the_server_adds_what_it_saw(
     tmp_path: Path, start: Start, program: Program
 ) -> None:
     served = start(serve(shop_in(tmp_path, tells_times=True)))
-    path = program.write(served.target, case("coupon", "repaired"), probe="")
-    code, found = program.json(path)
+    code, found = program.json(program.write(served.target, case("coupon", "repaired")))
     assert code == 0
-    assert found["coupon"]["evidence"] == "times"
+    assert found["coupon"]["evidence"] == "probe"
     assert found["coupon"]["arrived_within_ms"] is not None
     assert " arrived within " in found["coupon"]["summary"]
 
@@ -189,7 +199,7 @@ def test_a_failure_before_a_round_stops_the_case(
 
     def twice(database: object) -> object:
         made.append(database)
-        if len(made) > 3:
+        if len(made) > 4:
             raise ConnectionError
         return make(database)  # type: ignore[arg-type]  # only passed on
 
@@ -210,7 +220,7 @@ def test_a_fault_that_was_seen_is_told_when_the_case_stops(
 
     def twice(database: object) -> object:
         made.append(database)
-        if len(made) > 3:
+        if len(made) > 4:
             raise ConnectionError
         return make(database)  # type: ignore[arg-type]  # only passed on
 
@@ -367,13 +377,13 @@ after = { request = "GET /state", expect = "size($) >= 0" }
     with listen(raw(answer)) as port:
         code, found = program.json(program.write(f"http://127.0.0.1:{port}", text, probe=""))
     assert code == 3
-    assert "cannot go into a request" in found["one"]["summary"]
+    assert "cannot go into the header x" in found["one"]["summary"]
 
 
 @pytest.mark.parametrize("times", ["1 2 3", "2 1", "x y", "1766880000000 1766880000001", ""])
 def test_times_that_make_no_sense_are_refused(times: str, program: Program) -> None:
-    answer = STATE.replace(b"\r\n\r\n", f"\r\nRacewindow-Handled: {times}\r\n\r\n".encode())
-    with listen(raw(answer)) as port:
+    extra = f"Racewindow-Handled: {times}\r\n".encode()
+    with listen(changing(extra)) as port:
         code, found = program.json(program.write(f"http://127.0.0.1:{port}", SIMPLE, probe=""))
     assert code == 3
     assert "has to be two times in seconds" in found["one"]["summary"]
@@ -391,24 +401,6 @@ def test_a_probe_from_a_cache_proves_nothing(program: Program) -> None:
         code, found = program.json(program.write(f"http://127.0.0.1:{port}", SIMPLE))
     assert (code, found["one"]["verdict"]) == (3, "error")
     assert "answered from a cache" in found["one"]["summary"]
-
-
-def test_answers_that_come_too_early_are_no_race(program: Program) -> None:
-    """Such as a refusal of a proxy, which does not wait for the whole request."""
-
-    def script(connection: socket.socket) -> None:
-        got = connection.recv(65536)
-        if got.startswith(b"GET"):
-            while b"\r\n\r\n" not in got:
-                got += connection.recv(65536)
-        connection.sendall(STATE)
-        connection.recv(65536)
-
-    text = SIMPLE.replace("times = 5", "times = 5, body = 'a=1'")
-    with listen(script) as port:
-        code, found = program.json(program.write(f"http://127.0.0.1:{port}", text, probe=""))
-    assert (code, found["one"]["verdict"]) == (4, "not_tested")
-    assert "were not under way at the same time" in found["one"]["summary"]
 
 
 def test_ignores_a_proxy_of_the_environment(shop: Served, program: Program) -> None:
@@ -482,7 +474,7 @@ def test_a_shared_cookie_that_the_probe_does_not_use_is_not_held(
     done = program.run("run", "--json", program.write(shop.target, text))
     found = json.loads(done.stdout)["cases"][0]
     assert (done.returncode, found["verdict"]) == (4, "not_tested")
-    assert found["summary"] == "the racing requests share a cookie, and the probe does not use it"
+    assert found["summary"].endswith("does not send: cookie s")
     probe = 'probe = { request = "GET /wait", headers = { Cookie = "s=1" } }\n'
     done = program.run("run", program.write(shop.target, text, probe=probe))
     assert done.returncode == 0

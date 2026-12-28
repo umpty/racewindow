@@ -12,3 +12,8 @@ bench:
 
 frameworks:
 	uv run python -m tests.frameworks
+
+.PHONY: readme
+
+readme:
+	uv run python -m tests.github_view

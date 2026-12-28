@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from statistics import median
 
+from racewindow.clean import clean
 from racewindow.expect import Difference
 
 SHORTEST_PROBE = 0.1
@@ -15,16 +16,21 @@ CONFIDENCE = 0.95
 NO_PROBE = "nothing shows that the server handles two requests at the same time"
 ONE_BY_ONE = "the server handled the probes one after another"
 SHORT_PROBE = "the probe does not wait long enough in the application to prove anything"
-DOOR = "the racing requests share a cookie, and the probe does not use it"
+DOOR = "the racing requests share something that the probe does not send"
+KEY = "all racing requests share one idempotency key, and only one reaches the action"
+UNCHANGED = (
+    "the requests changed nothing that after compares, so nothing shows that they did anything"
+)
 UNANSWERED_PROBE = "the server did not answer every probe when they came together"
 HINTS = {
     UNANSWERED_PROBE: "look at the number of workers or threads, and at timeout in the file",
     NO_PROBE: "add a probe to the file: a request that waits 200 ms in your application",
     ONE_BY_ONE: "start the application with as many workers or threads as in production, "
     "and give each request a session of its own",
-    DOOR: "a lock on the session, such as the session file of PHP, would make them wait for each "
-    "other and the probe would not show it: give the probe the same cookie, or each request a "
-    "session of its own",
+    DOOR: "a lock on it, such as the session file of PHP, would make the requests wait for each "
+    "other and the probe would not show it: give the probe the same, or each request its own",
+    KEY: "give each request a key of its own, such as {unique}-{n}",
+    UNCHANGED: "look at what the requests answer: maybe a field is misspelled or refused",
     SHORT_PROBE: "let it wait 200 ms longer than the other requests take",
 }
 
@@ -203,8 +209,10 @@ class Facts:
     obstacle: str | None = None
     """Why the case tests nothing."""
     repair: str = ""
-    is_shared: bool = False
-    """The racing requests share a cookie that the probe does not use."""
+    shared: set[str] = field(default_factory=set)
+    """What every racing request sends alike, and the probe does not."""
+    key: str | None = None
+    """The header with an idempotency key that all racing requests share."""
 
 
 def judge(facts: Facts) -> Result:
@@ -229,10 +237,14 @@ def judge(facts: Facts) -> Result:
         in_turn=facts.in_turn,
         evidence=evidence,
         at_once=at_once,
-        hint=HINTS.get(reason, "") if verdict is Verdict.NOT_TESTED else "",
+        hint=hint(reason) if verdict is Verdict.NOT_TESTED else "",
         repair=facts.repair if verdict is Verdict.BROKEN else None,
         skipped=flaws,
     )
+
+
+def hint(reason: str) -> str:
+    return next((advice for flaw, advice in HINTS.items() if reason.startswith(flaw)), "")
 
 
 def missing(facts: Facts, flaws: Counter[str]) -> str:
@@ -246,15 +258,20 @@ def missing(facts: Facts, flaws: Counter[str]) -> str:
 
 
 def shown(facts: Facts) -> tuple[Evidence | None, int | None, str]:
-    """What shows that the server handles requests at the same time, or why nothing does."""
-    known = [one.handled for one in facts.rounds if one.handled is not None]
-    if known and len(known) == len(facts.rounds):
-        most = int(median(known))
-        return (Evidence.TIMES, most, "") if most > 1 else (None, None, ONE_BY_ONE)
-    if facts.probe is None:
+    """Every proof that a held case needs, or the first one that is missing.
+
+    The clock of the application can only lower this: it is not a proof of its own.
+    """
+    probe = facts.probe
+    if probe is None:
         return None, None, NO_PROBE
-    if facts.probe.flaw:
-        return None, None, facts.probe.flaw
-    if facts.is_shared:
-        return None, None, DOOR
-    return Evidence.PROBE, facts.probe.at_once, ""
+    if probe.flaw:
+        return None, None, probe.flaw
+    if facts.shared:
+        return None, None, f"{DOOR}: {clean(', '.join(sorted(facts.shared)))}"
+    if facts.key:
+        return None, None, KEY
+    known = [one.handled for one in facts.rounds if one.handled is not None]
+    if known and len(known) == len(facts.rounds) and median(known) < 2:  # noqa: PLR2004 - two make a race
+        return None, None, ONE_BY_ONE
+    return Evidence.PROBE, probe.at_once, ""

@@ -2,8 +2,9 @@
 
 import json
 import re
+import time
 from collections import Counter
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from decimal import Decimal
 from typing import Protocol
@@ -14,10 +15,15 @@ from racewindow.errors import CaseError
 from racewindow.exchange import Answer, Exchange, Request
 from racewindow.expect import Difference
 from racewindow.fill import NUMBER, UNIQUE, Tree, as_is, fill, in_form, in_path, unique
-from racewindow.judge import Facts, Probe, Result, Round, Span, judge, most_at_once
-from racewindow.plan import FORM_TYPE, Before, Case, Save, Source, Step
+from racewindow.judge import UNCHANGED, Facts, Probe, Result, Round, Span, judge, most_at_once
+from racewindow.plan import FORM_TYPE, HEADER_VALUE, Before, Case, Save, Source, Step
 
 TIMES_HEADER = "racewindow-handled"
+IDEMPOTENT = re.compile(r"idempot", re.IGNORECASE)
+PATH = re.compile(r"[!-~]*", re.ASCII)
+OWN_HEADERS = frozenset(
+    {"user-agent", "accept", "content-type", "content-length", "cache-control", "host"}
+)
 TIME = re.compile(r"\d{1,12}(?:\.\d{1,9})?", re.ASCII)
 LATEST_TIME = 10**11
 NOT_HANDLED = frozenset({429, 502, 503, 504})
@@ -36,7 +42,8 @@ REPAIR_ONCE = (
 )
 REPAIR_LIMIT = (
     "make the check and the write one step: an UPDATE with the limit in its WHERE and a look at "
-    "the number of changed rows, or SELECT ... FOR UPDATE before the check"
+    "the number of changed rows, or SELECT ... FOR UPDATE on the row that the counted rows belong "
+    "to, and not on the counted rows"
 )
 REPAIR_TWO = (
     "let both requests lock the same row before they read, with SELECT ... FOR UPDATE, "
@@ -51,6 +58,7 @@ class Sender(Protocol):
 
 class Pacer(Protocol):
     def wait(self) -> None: ...
+    def left(self, ago: float) -> None: ...
     def later(self, seconds: float) -> None: ...
 
 
@@ -87,7 +95,7 @@ class Runner:
     around: Around
     accepted: set[int] = field(default_factory=set)
     delays: list[float] = field(default_factory=list)
-    probe_apart: bool = False
+    probe_items: dict[str, str] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         self.facts = Facts(self.case.name, self.rounds, repair=repair(self.case))
@@ -121,6 +129,7 @@ class Runner:
         """Everything one after another. Has to hold, or it is no matter of a race."""
         self.around.progress(f"{self.case.name}  one after another")
         values = self.prepare()
+        start = self.look(values)[1]
         refused: Counter[int] = Counter()
         is_accepted = False
         for step, request in self.requests(values):
@@ -130,19 +139,37 @@ class Runner:
                 is_accepted = True
             else:
                 refused[answer.status or 0] += 1
-        differences = self.check(values)
+        differences, end = self.look(values)
+        again = self.look(self.prepare())[1]
+        if again != start:
+            raise CaseError(
+                "before does not make a fresh state: after it, "
+                f"{self.compared()} was not the same twice"
+            )
         if is_accepted:
             facts.in_turn = differences
+            if end == start:
+                facts.obstacle = UNCHANGED
             return
         said = ", ".join(f"{times} times {status}" for status, times in refused.most_common())
         facts.obstacle = f"no request was accepted, also one after another: {said}"
+
+    def compared(self) -> str:
+        paths = [
+            term.shown
+            for one in self.case.after
+            for each in one.expectation.comparisons
+            for term in (each.left, each.right)
+            if isinstance(term, expect.Path)
+        ]
+        return clean(", ".join(dict.fromkeys(paths)))
 
     def measure(self, facts: Facts) -> None:
         """Sends the request that waits: alone, together and alone again."""
         step = self.case.probe
         if step is None:
             return
-        self.probe_apart = self.cookie(step) not in {self.cookie(one) for one in self.case.race}
+        self.probe_items = items(step.headers)
         self.around.progress(f"{self.case.name}  probe")
         values = self.prepare()
         delay = min(self.delays)
@@ -155,9 +182,8 @@ class Runner:
             self.note(step, answer)
             if answer.is_complete:
                 self.succeeded(step, answer)
+        self.around.pace.left(since(exchange))
         alone.append(self.probe(step, requests[-1]))
-        if any(answer.header("age") for answer in exchange.answers):
-            raise CaseError(f"{step.shown} was answered from a cache, and proves nothing")
         started = min(answer.released for answer in exchange.answers)
         ended = max(answer.done or started for answer in exchange.answers)
         unanswered = sum(not answer.is_complete for answer in exchange.answers)
@@ -171,12 +197,11 @@ class Runner:
     def round(self) -> Round:
         values = self.prepare()
         pairs = self.requests(values)
-        cookies = {self.lower(request).get("cookie") for _, request in pairs}
-        if len(cookies) == 1 and None not in cookies and self.probe_apart:
-            self.facts.is_shared = True
+        self.share(pairs)
         self.around.may_go_on()
         self.around.pace.wait()
         exchange = self.around.client.together([request for _, request in pairs])
+        self.around.pace.left(since(exchange))
         for (step, _), answer in zip(pairs, exchange.answers, strict=True):
             self.note(step, answer)
             self.count(step, answer)
@@ -185,13 +210,16 @@ class Runner:
         differences = self.check(values)
         return seen(steps, exchange, differences)
 
-    @staticmethod
-    def lower(request: Request) -> dict[str, str]:
-        return {name.lower(): value for name, value in request.headers}
-
-    @staticmethod
-    def cookie(step: Step) -> tuple[str, ...]:
-        return tuple(value for name, value in step.headers if name.lower() == "cookie")
+    def share(self, pairs: Sequence[tuple[Step, Request]]) -> None:
+        """What every racing request sends alike, and a probe has to send too."""
+        found = [items(request.headers) for _, request in pairs]
+        templates = items(pairs[0][0].headers)
+        for key, value in found[0].items():
+            if all(one.get(key) == value for one in found):
+                if IDEMPOTENT.search(key):
+                    self.facts.key = key.partition(" ")[0]
+                elif self.probe_items.get(key) != templates.get(key):
+                    self.facts.shared.add(key)
 
     def prepare(self) -> Values:
         """Makes a fresh state. When that fails the state is unknown, and the case ends."""
@@ -218,7 +246,12 @@ class Runner:
         return found
 
     def check(self, values: Values) -> tuple[Difference, ...]:
+        return self.look(values)[0]
+
+    def look(self, values: Values) -> tuple[tuple[Difference, ...], tuple[object, ...]]:
+        """What does not hold, and the values that were compared."""
         found: list[Difference] = []
+        state: list[object] = []
         for step in self.case.after:
             if step.wait:
                 self.around.sleep(step.wait)
@@ -226,27 +259,36 @@ class Runner:
             self.succeeded(step, answer)
             content = expect.document(bytes(answer.body), step.shown)
             found += expect.differences(step.expectation, content, values.shared, step.shown)
-        return tuple(found)
+            state += expect.compared(step.expectation, content, step.shown)
+        return tuple(found), tuple(state)
 
     def requests(self, values: Values) -> list[tuple[Step, Request]]:
         steps = [one for one in self.case.race for _ in range(one.times)]
         return [(step, self.request(step, values.of(index))) for index, step in enumerate(steps)]
 
     def request(self, step: Step, values: Mapping[str, object]) -> Request:
-        headers = {"user-agent": self.around.agent, "accept": "*/*"}
+        headers = {"user-agent": self.around.agent, "accept": "*/*", "cache-control": "no-cache"}
         for name, value in step.headers:
             headers[name] = fill(value, values)
             if name not in OPEN_HEADERS:
                 self.around.secrets.add(headers[name])
+            if not HEADER_VALUE.fullmatch(headers[name]):
+                raise CaseError(f"a saved value cannot go into the header {clean(name)}")
         for value in self.around.environment.values():
             self.around.secrets.add(value)
-        body = None
-        if isinstance(step.body, Tree):
-            body = as_json(step.body.filled(values)).encode()
-        elif step.body is not None:
-            is_form = headers["content-type"].partition(";")[0].strip().lower() == FORM_TYPE
-            body = fill(step.body, values, in_form if is_form else as_is).encode()
-        return Request(step.method, fill(step.path, values, in_path), tuple(headers.items()), body)
+        try:
+            body = None
+            if isinstance(step.body, Tree):
+                body = as_json(step.body.filled(values)).encode()
+            elif step.body is not None:
+                is_form = headers["content-type"].partition(";")[0].strip().lower() == FORM_TYPE
+                body = fill(step.body, values, in_form if is_form else as_is).encode()
+            path = fill(step.path, values, in_path)
+        except UnicodeError:
+            raise CaseError(f"a saved value cannot be sent in {step.shown}") from None
+        if not PATH.fullmatch(path):
+            raise CaseError(f"a saved value cannot be sent in the path of {step.shown}")
+        return Request(step.method, path, tuple(headers.items()), body)
 
     def send(self, step: Step, request: Request) -> Answer:
         self.around.may_go_on()
@@ -261,6 +303,8 @@ class Runner:
         return answer
 
     def note(self, step: Step, answer: Answer) -> None:
+        if answer.header("age"):
+            raise CaseError(f"{step.shown} was answered from a cache, and proves nothing")
         said = answer.fault or f"{answer.status} in {answer.seconds * 1000:.1f} ms"
         self.around.log(self.case.name, f"{step.shown}  {said}")
 
@@ -287,6 +331,27 @@ class Runner:
             if max(waits) > LONGEST_PAUSE:
                 raise CaseError(f"the server asks for a pause of {max(waits)} s")
             self.around.pace.later(max(waits))
+
+
+def since(exchange: Exchange) -> float:
+    """Seconds since the last bytes of the group left."""
+    return max(0.0, (time.perf_counter_ns() - max(one.released for one in exchange.answers)) / 1e9)
+
+
+def items(headers: Iterable[tuple[str, str]]) -> dict[str, str]:
+    """What a request sends that a lock can be keyed on: each cookie, and each other header."""
+    found: dict[str, str] = {}
+    for given, value in headers:
+        name = given.lower()
+        if name in OWN_HEADERS:
+            continue
+        if name != "cookie":
+            found[name] = value
+            continue
+        for pair in value.split(";"):
+            cookie, _, rest = pair.strip().partition("=")
+            found[f"cookie {cookie}"] = rest
+    return found
 
 
 def seen(steps: Sequence[Step], exchange: Exchange, differences: tuple[Difference, ...]) -> Round:

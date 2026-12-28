@@ -12,7 +12,8 @@ from pathlib import Path
 
 import pytest
 from tests.program import SCRIPT, Program, case, pay
-from tests.servers import Served, listen, raw, serve, serve_two, shop_in
+from tests.servers import Served, changing, listen, raw, serve, serve_two, shop_in
+from tests.shop import reply
 
 from racewindow import cli
 
@@ -64,12 +65,12 @@ def test_a_dry_run_shows_everything_and_sends_nothing(shop: Served, program: Pro
     assert done.returncode == 0
     assert done.stdout == (
         f"{shop.target} at 127.0.0.1\n"
-        "coupon, 1 time one after another and 2 rounds\n"
+        "coupon, 1 time one after another, before once more, and 2 rounds\n"
         "  before  POST /new\n"
         "  race    POST /faulty/coupon, 20 at once\n"
         "  after   GET /state?...: discount == 10\n"
         "  probe   GET /wait, 3 alone and 20 at once\n"
-        "pay, 1 time one after another and 2 rounds\n"
+        "pay, 1 time one after another, before once more, and 2 rounds\n"
         "  before  POST /new\n"
         "  race    POST /faulty/add, 10 at once\n"
         "  race    POST /faulty/pay, 1 at once\n"
@@ -91,9 +92,9 @@ def test_sends_what_a_dry_run_showed(shop: Served, program: Program) -> None:
     program.run("run", program.write(shop.target, case("coupon", "repaired")))
     sent = [target.partition("?")[0] for _, target in shop.shop.seen]
     assert {name: sent.count(name) for name in set(sent)} == {
-        "/new": 4,
+        "/new": 5,
         "/repaired/coupon": 60,
-        "/state": 3,
+        "/state": 5,
         "/wait": 23,
     }
 
@@ -227,6 +228,8 @@ def test_everything_that_can_be_sent(
 
     def keep(method: str, target: str, body: bytes) -> object:
         got.append((method, target, body))
+        if "/state" in target:
+            return reply(200, {"id": 1})
         return answer("GET", "/wait", b"") if "/act" in target else answer("POST", "/new", b"")
 
     shop.answer = keep  # type: ignore[assignment, method-assign]  # keeps what came in
@@ -250,33 +253,21 @@ after = { request = "GET /state", expect = "id != {user}", wait = 0.01 }
     user = json.loads(got[1][2])["user"]
     assert isinstance(user, int)
     assert [one[1] for one in got[1:4]] == [f"/base/login/{n}" for n in (1, 2, 3)]
-    method, target, body = got[4]
+    method, target, body = got[5]
     assert (method, target.endswith("?n=1"), json.loads(body)) == (
         "PUT",
         True,
         {"user": user, "n": 1},
     )
-    assert got[6] == ("GET", "/base/act/a%20b", b"")
-    assert got[0][1] != got[8][1]
+    assert got[7] == ("GET", "/base/act/a%20b", b"")
+    assert got[0][1] != got[9][1]
 
 
 def test_a_pause_that_the_server_asks_for_is_too_long(program: Program) -> None:
-    calls: list[bytes] = []
-
-    def script(connection: object) -> None:
-        got = connection.recv(65536)  # type: ignore[attr-defined]  # a socket
-        while b"\r\n\r\n" not in got:
-            got += connection.recv(65536)  # type: ignore[attr-defined]  # a socket
-        calls.append(got)
-        is_limited = got.startswith(b"POST") and len(calls) > 4
-        status = b"429 Slow\r\nRetry-After: 3600" if is_limited else b"200 OK"
-        connection.sendall(  # type: ignore[attr-defined]  # a socket
-            b"HTTP/1.1 " + status + b"\r\nContent-Length: 1\r\nConnection: close\r\n\r\n1"
-        )
-
-    text = '[case.one]\nrace = { request = "POST /", times = 3 }\n'
-    text += 'after = { request = "GET /", expect = "$ == 1" }\n'
-    with listen(script) as port:
+    text = '[case.one]\nbefore = { request = "POST /new" }\n'
+    text += 'race = { request = "POST /", times = 3 }\n'
+    text += 'after = { request = "GET /", expect = "n >= 0" }\n'
+    with listen(changing(slow_down_after=9)) as port:
         code, found = program.json(program.write(f"http://127.0.0.1:{port}", text, probe=""))
     assert code == 3
     assert "asks for a pause of 3600 s" in found["one"]["summary"]

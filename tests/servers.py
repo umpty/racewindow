@@ -102,6 +102,37 @@ def raw(answer: bytes) -> Script:
     return script
 
 
+def changing(extra: bytes = b"", *, slow_down_after: int | None = None) -> Script:
+    """A POST counts, POST /new starts again, a GET tells the count: something changes.
+
+    After that many requests every POST is told to wait an hour.
+    """
+    posts: list[int] = []
+    calls: list[int] = []
+
+    def script(connection: socket.socket) -> None:
+        got = b""
+        while b"\r\n\r\n" not in got:
+            if not (data := connection.recv(65536)):
+                return
+            got += data
+        calls.append(1)
+        if got.startswith(b"POST /new"):
+            posts.clear()
+        elif got.startswith(b"POST"):
+            posts.append(1)
+        body = b'{"n": %d}' % len(posts)
+        status = b"200 OK"
+        if got.startswith(b"POST /new"):
+            pass
+        elif got.startswith(b"POST") and slow_down_after and len(calls) > slow_down_after:
+            status = b"429 Slow\r\nRetry-After: 3600"
+        head = b"HTTP/1.1 %b\r\nContent-Type: application/json\r\nContent-Length: %d\r\n"
+        connection.sendall(head % (status, len(body)) + extra + b"\r\n" + body)
+
+    return script
+
+
 @dataclass
 class Speaker:
     """One HTTP/2 connection of a shop. Every request gets its own thread."""

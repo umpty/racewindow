@@ -185,7 +185,7 @@ def planned(plan: Plan, cases: Sequence[Case], address: str, rounds: int) -> str
         agreement = plan.agreement
         text.append(f"agreed by {clean(agreement.by)}, until {agreement.until}")
     for case in cases:
-        text.append(f"{case.name}, 1 time one after another and {rounds} rounds")
+        text.append(f"{case.name}, 1 time one after another, before once more, and {rounds} rounds")
         for before in case.before:
             each = f", for each of the {case.together}" if before.is_for_each else ""
             text.append(f"  before  {before.shown}{each}")
@@ -194,5 +194,5 @@ def planned(plan: Plan, cases: Sequence[Case], address: str, rounds: int) -> str
         if case.probe:
             text.append(f"  probe   {case.probe.shown}, 3 alone and {case.together} at once")
         else:
-            text.append("  probe   none, so it cannot be called held without Racewindow-Handled")
+            text.append("  probe   none, so it cannot be called held")
     return "\n".join(text) + "\n"
