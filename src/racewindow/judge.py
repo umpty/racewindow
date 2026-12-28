@@ -15,11 +15,16 @@ CONFIDENCE = 0.95
 NO_PROBE = "nothing shows that the server handles two requests at the same time"
 ONE_BY_ONE = "the server handled the probes one after another"
 SHORT_PROBE = "the probe does not wait long enough in the application to prove anything"
+DOOR = "the racing requests share a cookie, and the probe does not use it"
 UNANSWERED_PROBE = "the server did not answer every probe when they came together"
 HINTS = {
     UNANSWERED_PROBE: "look at the number of workers or threads, and at timeout in the file",
     NO_PROBE: "add a probe to the file: a request that waits 200 ms in your application",
-    ONE_BY_ONE: "start the application with as many workers or threads as in production",
+    ONE_BY_ONE: "start the application with as many workers or threads as in production, "
+    "and give each request a session of its own",
+    DOOR: "a lock on the session, such as the session file of PHP, would make them wait for each "
+    "other and the probe would not show it: give the probe the same cookie, or each request a "
+    "session of its own",
     SHORT_PROBE: "let it wait 200 ms longer than the other requests take",
 }
 
@@ -61,7 +66,12 @@ class Round:
 
     @property
     def is_broken(self) -> bool:
-        return bool(self.differences)
+        return bool(self.differences) and not self.is_unclear
+
+    @property
+    def is_unclear(self) -> bool:
+        """The state is wrong, and something else than a race can be the reason."""
+        return bool(self.differences) and (self.accepted == 0 or self.unanswered > 0)
 
     @property
     def flaw(self) -> str | None:
@@ -106,6 +116,10 @@ class Result:
     @property
     def first_broken(self) -> Round | None:
         return next((one for one in self.rounds if one.is_broken), None)
+
+    @property
+    def first_unclear(self) -> Round | None:
+        return next((one for one in self.rounds if one.is_unclear), None)
 
     @property
     def spread(self) -> float | None:
@@ -189,6 +203,8 @@ class Facts:
     obstacle: str | None = None
     """Why the case tests nothing."""
     repair: str = ""
+    is_shared: bool = False
+    """The racing requests share a cookie that the probe does not use."""
 
 
 def judge(facts: Facts) -> Result:
@@ -200,6 +216,8 @@ def judge(facts: Facts) -> Result:
         verdict, reason = Verdict.BROKEN, facts.problem or ""
     elif facts.problem:
         verdict, reason = Verdict.ERROR, facts.problem
+    elif unclear := next((one for one in rounds if one.is_unclear), None):
+        verdict, reason = Verdict.ERROR, unclear.flaw or ""
     elif untested := facts.obstacle or missing(facts, flaws) or doubt:
         verdict, reason = Verdict.NOT_TESTED, untested
     return Result(
@@ -237,4 +255,6 @@ def shown(facts: Facts) -> tuple[Evidence | None, int | None, str]:
         return None, None, NO_PROBE
     if facts.probe.flaw:
         return None, None, facts.probe.flaw
+    if facts.is_shared:
+        return None, None, DOOR
     return Evidence.PROBE, facts.probe.at_once, ""
