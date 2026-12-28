@@ -76,7 +76,7 @@ class Expectation:
     @property
     def is_limit(self) -> bool:
         """Whether it holds an amount above or below something."""
-        return any(one.sign in COMPARE for one in self.comparisons)
+        return any(one.sign in COMPARE or is_zero(one) for one in self.comparisons)
 
 
 @dataclass(frozen=True, slots=True)
@@ -92,6 +92,17 @@ class Difference:
         sign = {"==": "", "!=": "not "}.get(self.sign, f"{self.sign} ")
         left = clean(self.left)
         return f"{left} is {secrets.show(self.found)}, expected {sign}{secrets.show(self.wanted)}"
+
+
+def is_zero(one: Comparison) -> bool:
+    """Something that has to come to nothing, such as a balance that is used up."""
+    right = one.right
+    return (
+        one.sign == "=="
+        and isinstance(right, Constant)
+        and right.value == 0
+        and not isinstance(right.value, bool)
+    )
 
 
 def parse_path(text: str) -> tuple[str | int, ...]:
@@ -261,6 +272,16 @@ def differences(
         if not holds(left, one.sign, right, f"'{clean(expectation.text)}'"):
             found.append(Difference(name_of(one.left), left, one.sign, right))
     return found
+
+
+def compared(expectation: Expectation, content: object, where: str) -> list[object]:
+    """The values of the answer that the expectation looks at."""
+    return [
+        follow(term, content, where)
+        for one in expectation.comparisons
+        for term in (one.left, one.right)
+        if isinstance(term, Path)
+    ]
 
 
 def name_of(term: Term) -> str:

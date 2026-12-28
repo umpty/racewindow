@@ -1,6 +1,7 @@
 """Everything the README shows is read or run."""
 
 import datetime
+import io
 import re
 import time
 from collections.abc import Callable
@@ -52,7 +53,7 @@ def test_the_example_of_the_shop(tmp_path: Path, start: Start, program: Program)
 
 def test_the_times_of_the_example_are_read() -> None:
     [example] = blocks("python")
-    names: dict[str, object] = {"time": time}
+    names: dict[str, object] = {"time": time, "io": io}
     exec(example, names)  # noqa: S102 - our own README
     wrap = names["times"]
     assert callable(wrap)
@@ -62,6 +63,22 @@ def test_the_times_of_the_example_are_read() -> None:
         return [b"x"]
 
     seen: list[tuple[str, str]] = []
-    assert wrap(app)({}, lambda _, headers: seen.extend(headers)) == [b"x"]
+    environ: dict[str, object] = {"CONTENT_LENGTH": "3", "wsgi.input": io.BytesIO(b"a=1")}
+    assert wrap(app)(environ, lambda _, headers: seen.extend(headers)) == [b"x"]
+    assert environ["wsgi.input"].read() == b"a=1"  # type: ignore[attr-defined]  # a file
     begin, end = map(float, dict(seen)["Racewindow-Handled"].split())
     assert 0 <= end - begin < 10
+
+
+def test_every_fence_is_one_that_github_shows() -> None:
+    """A closing fence with text after it stays open, and the rest becomes part of the block."""
+    is_open = False
+    for number, line in enumerate(README.splitlines(), 1):
+        stripped = line.strip()
+        if not stripped.startswith("```"):
+            assert "```" not in line or is_open, f"line {number}: a fence in the middle of a line"
+            continue
+        if is_open:
+            assert stripped == "```", f"line {number}: the closing fence has text after it"
+        is_open = not is_open
+    assert not is_open

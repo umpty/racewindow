@@ -331,3 +331,6 @@ def main() -> int:
         if error.errno != CLOSED_PIPE:
             say(f"{PROGRAM}: {error.strerror}\n")
         return UNFINISHED
+    except Exception as error:  # noqa: BLE001 - whatever it is, it is no verdict about the application
+        say(f"{PROGRAM}: stopped by an unexpected {type(error).__name__}\n")
+        return UNFINISHED

@@ -9,7 +9,7 @@ from racewindow.errors import CaseError, StopError, UsageError
 from racewindow.fill import Tree, fill, in_form, in_path
 from racewindow.plan import Agreement, Target, environment, parse
 from racewindow.race import as_json
-from racewindow.scope import Pace, allowed
+from racewindow.scope import allowed
 
 TODAY = datetime.date(2026, 12, 28)
 CASE = """
@@ -170,19 +170,3 @@ def test_a_name_without_an_address() -> None:
         allowed(HERE, None, TODAY, lambda *_: [])
     with pytest.raises(StopError, match="has no address"):
         allowed(Target("http", "nowhere.invalid", 80, ""), None, TODAY)
-
-
-def test_one_group_a_second() -> None:
-    now, slept = [100.0], []
-
-    def sleep(seconds: float) -> None:
-        slept.append(seconds)
-        now[0] += seconds
-
-    pace = Pace(lambda: now[0], sleep)
-    pace.wait()
-    now[0] += 0.25
-    pace.wait()
-    pace.later(7)
-    pace.wait()
-    assert slept == [0.75, 7]

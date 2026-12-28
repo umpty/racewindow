@@ -72,7 +72,10 @@ class Pace:
     def wait(self) -> None:
         if (left := self.next - self.now()) > 0:
             self.sleep(left)
-        self.next = self.now() + SECONDS_BETWEEN_GROUPS
+
+    def left(self, ago: float) -> None:
+        """The last bytes of a group left this long ago: the next group goes a second after."""
+        self.next = max(self.next, self.now() - ago + SECONDS_BETWEEN_GROUPS)
 
     def later(self, seconds: float) -> None:
         self.next = max(self.next, self.now() + seconds)

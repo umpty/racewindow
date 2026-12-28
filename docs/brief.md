@@ -82,7 +82,8 @@ Out of scope: a port on this machine that is forwarded to another one, an applic
 
 - **Proof from a request that waits, not from the time of the race.** Seen from outside, the time on the way and the work at the same time look alike for quick requests. Only work that is much longer than the way shows the difference: the time of the fastest other request is taken off, and what is left has to be 100 ms or more.
 - **Half as fast again is the least.** One after another a group of probes takes at least the sum of their work. The proof asks for one and a half times faster than that, which a server with two workers reaches.
-- **The clock of the application goes before the probe.** It is about the racing requests themselves. A probe can run next to others while the action waits for its turn.
+- **The clock of the application can only lower a verdict.** It starts when the headers arrive and the last byte is held back, so every request with a body overlaps by construction. Held needs the probe, and the probe has to go through the same locks as the racing requests.
+- **Held asks for all proofs at once, in one place (`shown` in `judge.py`),** and says which one is missing: overlap, a probe through the same cookies and headers, an action that changed a compared value, `before` that gives the same start twice, no cache, and no shared idempotency key.
 - **An answer with 429, 502, 503 or 504 did not reach the application** and does not count as under way.
 - **All rounds are run, also after the first fault.** How often it shows tells how wide the window is, and whether a repair helped.
 - **A new connection for every group,** closed as soon as its answer is complete. Gunicorn with one worker waits two seconds for that before it takes the next request.
@@ -101,5 +102,5 @@ Out of scope: a port on this machine that is forwarded to another one, an applic
 - A server that handles one request at a time is never held, whichever way it is reached.
 - Counted at the server: never more than 30 at once, one group a second, and nothing after a signal.
 - A host that is not this machine is refused without a valid agreement, and no redirect is followed.
-- Marked secrets show up in no output.
+- Marked secrets show up in no output, also when they are shorter than four characters.
 - Every option, exit code, key and JSON field is documented and tested.

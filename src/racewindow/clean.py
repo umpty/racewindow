@@ -1,5 +1,6 @@
 """Makes text from files and servers safe to show."""
 
+import re
 import unicodedata
 from decimal import Decimal
 from urllib.parse import quote, quote_plus, unquote, unquote_plus
@@ -7,6 +8,7 @@ from urllib.parse import quote, quote_plus, unquote, unquote_plus
 HIDDEN = {"Cc", "Cf", "Cs", "Co", "Cn", "Zl", "Zp"}
 MASK = "***"
 SHORTEST_SECRET = 4
+SHORTEST_WHOLE = 2
 LONGEST = 80
 
 
@@ -25,8 +27,11 @@ class Secrets:
 
     def __init__(self) -> None:
         self.known: set[str] = set()
+        self.short: set[str] = set()
 
     def add(self, text: str) -> None:
+        if SHORTEST_WHOLE <= len(text) < SHORTEST_SECRET:
+            self.short.add(text)
         for part in (text, *text.replace(";", " ").replace(",", " ").replace("=", " ").split()):
             if len(part) >= SHORTEST_SECRET:
                 self.known |= {part, unquote(part), unquote_plus(part), quote(part, safe="")}
@@ -38,6 +43,8 @@ class Secrets:
             return MASK
         for secret in sorted(self.known, key=len, reverse=True):
             text = text.replace(secret, MASK)
+        for secret in self.short:
+            text = re.sub(rf"(?<!\w){re.escape(secret)}(?!\w)", MASK, text)
         return text
 
     def show(self, value: object) -> str:
