@@ -4,18 +4,18 @@ probe = { request = "GET /wait" }
 
 [case.coupon]
 before = { request = "POST /new", save = "id" }
-race = { request = "POST /faulty/coupon", body = "id={id}", times = 20 }
+race = { request = "POST /faulty/coupon", body = "id={id}", refused = 409, times = 20 }
 after = { request = "GET /state?id={id}", expect = "discount == 10" }
 
 [case.withdraw]
 before = { request = "POST /new", save = "id" }
-race = { request = "POST /repaired/withdraw", body = "id={id}", times = 20 }
+race = { request = "POST /repaired/withdraw", body = "id={id}", refused = 409, times = 20 }
 after = { request = "GET /state?id={id}", expect = "balance >= 0" }
 
 [case.pay-while-adding]
 before = { request = "POST /new", save = "id" }
 race = [
-  { request = "POST /faulty/add", body = "id={id}", times = 10 },
-  { request = "POST /faulty/pay", body = "id={id}" },
+  { request = "POST /faulty/add", body = "id={id}", refused = 409, times = 10 },
+  { request = "POST /faulty/pay", body = "id={id}", refused = 409 },
 ]
 after = { request = "GET /state?id={id}", expect = "paid == total" }

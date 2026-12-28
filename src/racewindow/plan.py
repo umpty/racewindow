@@ -130,6 +130,8 @@ class Before(Step):
 @dataclass(frozen=True, slots=True)
 class Racer(Step):
     times: int
+    refusals: frozenset[int] | None = None
+    """How the rule under test refuses. Nothing named means that nobody said."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -240,14 +242,14 @@ def headers(table: Table) -> dict[str, str]:
     return found
 
 
-def statuses(table: Table) -> frozenset[int] | None:
-    given = table.get("status")
+def statuses(table: Table, key: str = "status") -> frozenset[int] | None:
+    given = table.get(key)
     if given is None:
         return None
     listed = given if isinstance(given, list) else [given]
     found = {one for one in listed if type(one) is int and one in range(200, 600)}
     if not found or len(found) != len(listed):
-        raise table.wrong("status", "has to be a status such as 302, or a list of them")
+        raise table.wrong(key, "has to be a status such as 302, or a list of them")
     return frozenset(found)
 
 
@@ -362,8 +364,12 @@ def read_case(name: str, content: object, top: Table, target: Target) -> Case:
 
     race: list[Racer] = []
     for one, place in listed(table, "race"):
-        inner = Table(one, place, STEP_KEYS | {"times"})
-        racer = Racer(*step(inner, target, common), inner.count("times", 1, MOST_TOGETHER, 1))
+        inner = Table(one, place, STEP_KEYS | {"times", "refused"})
+        racer = Racer(
+            *step(inner, target, common),
+            inner.count("times", 1, MOST_TOGETHER, 1),
+            statuses(inner, "refused"),
+        )
         known(place, racer.names, shared | own | {NUMBER}, ())
         race.append(racer)
     together = sum(one.times for one in race)

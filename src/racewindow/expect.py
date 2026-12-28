@@ -274,14 +274,39 @@ def differences(
     return found
 
 
-def compared(expectation: Expectation, content: object, where: str) -> list[object]:
-    """The values of the answer that the expectation looks at."""
+class Missing:
+    """What is not there yet: a refused answer, an empty list, a field that comes later."""
+
+    def __repr__(self) -> str:
+        return "not there"
+
+
+NOT_THERE = Missing()
+
+
+def paths(expectation: Expectation) -> list[Path]:
     return [
-        follow(term, content, where)
+        term
         for one in expectation.comparisons
         for term in (one.left, one.right)
         if isinstance(term, Path)
     ]
+
+
+def compared(
+    expectation: Expectation, content: object, where: str, *, lenient: bool = False
+) -> list[object]:
+    """The values of the answer that the expectation looks at. Before the action a value that
+    is not there is a state of its own."""
+    found: list[object] = []
+    for term in paths(expectation):
+        try:
+            found.append(follow(term, content, where))
+        except CaseError:
+            if not lenient:
+                raise
+            found.append(NOT_THERE)
+    return found
 
 
 def name_of(term: Term) -> str:

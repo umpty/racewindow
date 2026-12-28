@@ -4,10 +4,11 @@ import json
 import re
 import time
 from collections import Counter
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from decimal import Decimal
 from typing import Protocol
+from urllib.parse import parse_qsl, urlsplit
 
 from racewindow import expect
 from racewindow.clean import Secrets, clean, plain
@@ -16,10 +17,13 @@ from racewindow.exchange import Answer, Exchange, Request
 from racewindow.expect import Difference
 from racewindow.fill import NUMBER, UNIQUE, Tree, as_is, fill, in_form, in_path, unique
 from racewindow.judge import UNCHANGED, Facts, Probe, Result, Round, Span, judge, most_at_once
-from racewindow.plan import FORM_TYPE, HEADER_VALUE, Before, Case, Save, Source, Step
+from racewindow.plan import FORM_TYPE, HEADER_VALUE, After, Before, Case, Save, Source, Step
 
 TIMES_HEADER = "racewindow-handled"
 IDEMPOTENT = re.compile(r"idempot", re.IGNORECASE)
+SENSITIVE = re.compile(
+    r"idempot|token|secret|passw|session|csrf|xsrf|jwt|auth|api_?key|^sid$", re.IGNORECASE
+)
 PATH = re.compile(r"[!-~]*", re.ASCII)
 OWN_HEADERS = frozenset(
     {"user-agent", "accept", "content-type", "content-length", "cache-control", "host"}
@@ -96,6 +100,7 @@ class Runner:
     accepted: set[int] = field(default_factory=set)
     delays: list[float] = field(default_factory=list)
     probe_items: dict[str, str] = field(default_factory=dict)
+    start: tuple[object, ...] = ()
 
     def __post_init__(self) -> None:
         self.facts = Facts(self.case.name, self.rounds, repair=repair(self.case))
@@ -129,7 +134,7 @@ class Runner:
         """Everything one after another. Has to hold, or it is no matter of a race."""
         self.around.progress(f"{self.case.name}  one after another")
         values = self.prepare()
-        start = self.look(values)[1]
+        start = self.start = self.look(values, start=True)[1]
         refused: Counter[int] = Counter()
         is_accepted = False
         for step, request in self.requests(values):
@@ -140,7 +145,7 @@ class Runner:
             else:
                 refused[answer.status or 0] += 1
         differences, end = self.look(values)
-        again = self.look(self.prepare())[1]
+        again = self.look(self.prepare(), start=True)[1]
         if again != start:
             raise CaseError(
                 "before does not make a fresh state: after it, "
@@ -153,6 +158,17 @@ class Runner:
             return
         said = ", ".join(f"{times} times {status}" for status, times in refused.most_common())
         facts.obstacle = f"no request was accepted, also one after another: {said}"
+
+    @staticmethod
+    def begun(step: After, answer: Answer) -> list[object]:
+        if step.accepts(answer.status):
+            try:
+                content = expect.document(bytes(answer.body), step.shown)
+            except CaseError:
+                pass
+            else:
+                return expect.compared(step.expectation, content, step.shown, lenient=True)
+        return [expect.NOT_THERE] * len(expect.paths(step.expectation))
 
     def compared(self) -> str:
         paths = [
@@ -169,20 +185,17 @@ class Runner:
         step = self.case.probe
         if step is None:
             return
-        self.probe_items = items(step.headers)
+        self.probe_items = step_items(step)
         self.around.progress(f"{self.case.name}  probe")
         values = self.prepare()
         delay = min(self.delays)
         requests = [self.request(step, values.of(index)) for index in range(self.case.together)]
         alone = [self.probe(step, requests[index]) for index in range(2)]
-        self.around.may_go_on()
-        self.around.pace.wait()
-        exchange = self.around.client.together(requests)
+        exchange = self.group(requests)
         for answer in exchange.answers:
             self.note(step, answer)
             if answer.is_complete:
                 self.succeeded(step, answer)
-        self.around.pace.left(since(exchange))
         alone.append(self.probe(step, requests[-1]))
         started = min(answer.released for answer in exchange.answers)
         ended = max(answer.done or started for answer in exchange.answers)
@@ -198,26 +211,35 @@ class Runner:
         values = self.prepare()
         pairs = self.requests(values)
         self.share(pairs)
-        self.around.may_go_on()
-        self.around.pace.wait()
-        exchange = self.around.client.together([request for _, request in pairs])
-        self.around.pace.left(since(exchange))
+        exchange = self.group([request for _, request in pairs])
         for (step, _), answer in zip(pairs, exchange.answers, strict=True):
             self.note(step, answer)
             self.count(step, answer)
         self.back_off(exchange.answers)
         steps = [step for step, _ in pairs]
-        differences = self.check(values)
-        return seen(steps, exchange, differences)
+        differences, state = self.look(values)
+        return seen(steps, exchange, differences, unchanged=state == self.start)
+
+    def group(self, requests: Sequence[Request]) -> Exchange:
+        """Sends a group. The second counts from the moment that the last bytes left."""
+        self.around.may_go_on()
+        self.around.pace.wait()
+        try:
+            exchange = self.around.client.together(requests)
+        except BaseException:
+            self.around.pace.left(0.0)
+            raise
+        self.around.pace.left(since(exchange))
+        return exchange
 
     def share(self, pairs: Sequence[tuple[Step, Request]]) -> None:
         """What every racing request sends alike, and a probe has to send too."""
-        found = [items(request.headers) for _, request in pairs]
-        templates = items(pairs[0][0].headers)
+        found = [sent_items(request) for _, request in pairs]
+        templates = step_items(pairs[0][0])
         for key, value in found[0].items():
             if all(one.get(key) == value for one in found):
                 if IDEMPOTENT.search(key):
-                    self.facts.key = key.partition(" ")[0]
+                    self.facts.key = key
                 elif self.probe_items.get(key) != templates.get(key):
                     self.facts.shared.add(key)
 
@@ -248,14 +270,22 @@ class Runner:
     def check(self, values: Values) -> tuple[Difference, ...]:
         return self.look(values)[0]
 
-    def look(self, values: Values) -> tuple[tuple[Difference, ...], tuple[object, ...]]:
-        """What does not hold, and the values that were compared."""
+    def look(
+        self, values: Values, *, start: bool = False
+    ) -> tuple[tuple[Difference, ...], tuple[object, ...]]:
+        """What does not hold, and the values that were compared.
+
+        At the start nothing needs to be there yet: that is a state too.
+        """
         found: list[Difference] = []
         state: list[object] = []
         for step in self.case.after:
             if step.wait:
                 self.around.sleep(step.wait)
             answer = self.send(step, self.request(step, values.shared))
+            if start:
+                state += self.begun(step, answer)
+                continue
             self.succeeded(step, answer)
             content = expect.document(bytes(answer.body), step.shown)
             found += expect.differences(step.expectation, content, values.shared, step.shown)
@@ -271,7 +301,7 @@ class Runner:
         for name, value in step.headers:
             headers[name] = fill(value, values)
             if name not in OPEN_HEADERS:
-                self.around.secrets.add(headers[name])
+                self.around.secrets.add_header(name, headers[name])
             if not HEADER_VALUE.fullmatch(headers[name]):
                 raise CaseError(f"a saved value cannot go into the header {clean(name)}")
         for value in self.around.environment.values():
@@ -354,8 +384,76 @@ def items(headers: Iterable[tuple[str, str]]) -> dict[str, str]:
     return found
 
 
-def seen(steps: Sequence[Step], exchange: Exchange, differences: tuple[Difference, ...]) -> Round:
+def flat(content: object, prefix: str = "") -> Iterator[tuple[str, str]]:
+    if isinstance(content, dict):
+        for name, one in content.items():
+            yield from flat(one, f"{prefix}.{name}" if prefix else str(name))
+    elif isinstance(content, list):
+        for index, one in enumerate(content):
+            yield from flat(one, f"{prefix}.{index}")
+    else:
+        yield prefix, json.dumps(content, default=str)
+
+
+def named(prefix: str, pairs: Iterable[tuple[str, str]]) -> dict[str, str]:
+    """What is sent in a query or a body, but only what a lock or a key can hang on."""
+    return {
+        f"{prefix} {name}": value
+        for name, value in pairs
+        if SENSITIVE.search(name.rpartition(".")[2])
+    }
+
+
+def sent_items(request: Request) -> dict[str, str]:
+    """Everything that this request sends of which sharing it with the others matters."""
+    found = items(request.headers)
+    found |= named("value", parse_qsl(urlsplit(request.path).query, keep_blank_values=True))
+    kind = {name.lower(): value for name, value in request.headers}.get("content-type", "")
+    if request.body:
+        text = request.body.decode("utf-8", "replace")
+        try:
+            pairs = (
+                list(flat(json.loads(text)))
+                if "json" in kind
+                else parse_qsl(text, keep_blank_values=True)
+            )
+        except ValueError:
+            pairs = []
+        found |= named("value", pairs)
+    return found
+
+
+def step_items(step: Step) -> dict[str, str]:
+    """The same, from the file: a value there is a text with names between braces."""
+    found = items(step.headers)
+    found |= named("value", parse_qsl(urlsplit(step.path).query, keep_blank_values=True))
+    if isinstance(step.body, Tree):
+        found |= named("value", flat(step.body.content))
+    elif step.body is not None:
+        found |= named("value", parse_qsl(step.body, keep_blank_values=True))
+    return found
+
+
+def seen(
+    steps: Sequence[Step],
+    exchange: Exchange,
+    differences: tuple[Difference, ...],
+    *,
+    unchanged: bool = False,
+) -> Round:
     answers = exchange.answers
+    unnamed: list[int] = []
+    stray: list[int] = []
+    for step, answer in zip(steps, answers, strict=True):
+        if not answer.is_complete or answer.status is None or answer.status in NOT_HANDLED:
+            continue
+        if step.accepts(answer.status):
+            continue
+        named = getattr(step, "refusals", None)
+        if named is None:
+            unnamed.append(answer.status)
+        elif answer.status not in named:
+            stray.append(answer.status)
     spans = [
         (answer.released, answer.arrived)
         for answer in answers
@@ -379,6 +477,9 @@ def seen(steps: Sequence[Step], exchange: Exchange, differences: tuple[Differenc
         handled=most_at_once(times) if len(times) > 1 else None,
         arrived=max(times)[0] - min(times)[0] if len(times) > 1 else None,
         differences=differences,
+        unchanged=unchanged,
+        unnamed=tuple(unnamed),
+        stray=tuple(stray),
     )
 
 

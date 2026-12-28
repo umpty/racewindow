@@ -1,3 +1,4 @@
+import signal
 import ssl
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, ExitStack
@@ -36,3 +37,12 @@ def authority(tmp_path: Path) -> tuple[ssl.SSLContext, Path]:
     path = tmp_path / "ca.pem"
     made.cert_pem.write_to_path(path)
     return context, path
+
+
+@pytest.fixture(autouse=True)
+def keep_signals() -> Iterator[None]:
+    """A test that runs the program in this process may not leave its handlers behind."""
+    kept = {number: signal.getsignal(number) for number in (signal.SIGINT, signal.SIGTERM)}
+    yield
+    for number, handler in kept.items():
+        signal.signal(number, handler)

@@ -15,7 +15,12 @@ concurrency:
 jobs:
   prove:
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        group: [gunicorn, nginx, other]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -24,4 +29,5 @@ jobs:
         with:
           enable-cache: false
       - run: make bench
-      - run: make prove ROUNDS=20
+        if: matrix.group == 'other'
+      - run: make prove ROUNDS=20 GROUP=${{ matrix.group }}

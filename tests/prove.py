@@ -31,6 +31,13 @@ SERVERS = {
 }
 
 
+GROUPS = {
+    "gunicorn": ["gunicorn, 32 threads", "gunicorn, tells its times"],
+    "nginx": ["nginx, HTTP/2 without encryption", "nginx, HTTP/2"],
+    "other": ["gunicorn, 1 worker", "nginx, HTTPS and HTTP/1.1", "caddy, HTTP/2"],
+}
+
+
 def compose(*args: str, certificates: str) -> str:
     return subprocess.run(
         ["docker", "compose", "--file", LAB, *args],
@@ -78,11 +85,14 @@ def wait(address: str) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--rounds", default="10")
+    parser.add_argument("--group", choices=sorted(GROUPS))
     options = parser.parse_args()
     wrong = 0
     names = [*EXPECTATIONS, "pay"]
     with lab() as certificates:
         for title, (service, port, scheme, http, repaired) in SERVERS.items():
+            if options.group and title not in GROUPS[options.group]:
+                continue
             found = compose("port", service, str(port), certificates=certificates)
             target = f"{scheme}://localhost:{found.strip().rpartition(':')[2]}"
             if scheme == "http" and http != "2":
@@ -113,7 +123,8 @@ def main() -> None:
                         f"  {one['name']:10}{one['verdict']:12}{one['summary']}{mark}\n"
                     )
                 sys.stdout.flush()
-    sys.stdout.write(f"{wrong} of {len(SERVERS) * 2 * len(names)} wrong\n")
+    chosen = GROUPS[options.group] if options.group else SERVERS
+    sys.stdout.write(f"{wrong} of {len(chosen) * 2 * len(names)} wrong\n")
     sys.exit(wrong > 0)
 
 

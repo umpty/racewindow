@@ -27,7 +27,7 @@ probe = { request = "GET /test/wait" }
 
 [case.coupon]
 before = { request = "POST /test/coupon", save = "code" }
-race = { request = "POST /cart/coupon", body = "code={code}", times = 20 }
+race = { request = "POST /cart/coupon", body = "code={code}", refused = 409, times = 20 }
 after = { request = "GET /cart", expect = "discount == 10" }
 ```
 
@@ -72,11 +72,12 @@ A server that handles one request at a time never shows the fault, neither does 
 
 - One after another, the requests did what is expected and at least one was accepted. When that already goes wrong it is no matter of a race, and the output says so.
 - One after another, the requests changed a value that `after` compares. A misspelled field that the application answers with `200` and no action changes nothing.
-- `before` makes the same start twice. A state from an earlier round is an error of the case, exit 3, and never BROKEN.
+- `before` makes the same start twice. A state that is not there before the action (a 404, an empty list, a field that comes later) is a start too, when it is the same twice. A state from an earlier round is an error of the case, exit 3, and never BROKEN.
+- Every request that was refused was refused the way that `refused` names, and at least one was accepted. A limit in front of the application that answers 403, or a 200 with an error in it, is no refusal by the rule: the round must have changed a value that `after` compares, or it does not count.
 - At least two requests were under way at the same moment, each complete and not answered yet, and at least one was accepted. Rounds without that do not count, and are named.
 - The server handles more than one request at a time. That takes a `probe`: a request that waits 200 ms in your application. Twenty of them together have to be clearly faster than one after another.
-- The probe went through the same locks as the racing requests. Every cookie, `Authorization` and other header that all racing requests send alike has to be sent by the probe too, or the case is not tested.
-- The requests did not share one idempotency key. With a header such as `Idempotency-Key = "{unique}"` all twenty carry the same key and only one reaches the action: use `{unique}-{n}`.
+- The probe went through the same locks as the racing requests. Every cookie, `Authorization` and other header that all racing requests send alike has to be sent by the probe too, or the case is not tested. The same goes for a value in the query or the body when its name says that it is a lock or a key (token, session, sid, csrf, auth, api key, idempotency); any other shared value in a body or path is not looked at.
+- The requests did not share one idempotency key, in a header, in the query or in the body. With a header such as `Idempotency-Key = "{unique}"` all twenty carry the same key and only one reaches the action: use `{unique}-{n}`.
 - Nothing came from a cache: an answer with an `Age` header is an error, and every request says `Cache-Control: no-cache`.
 
 Let the probe wait where your action waits, which is mostly the database: `SELECT pg_sleep(0.2)`. A probe can use the saved names of its case, so put it in the case. Here PHP locks the session file, and only a probe with that session shows it:
@@ -88,7 +89,7 @@ before = [
   { request = "POST /new", save = "id" },
   { request = "POST /login", save = { sid = "cookie:PHPSESSID" } },
 ]
-race = { request = "POST /cart/coupon", body = "id={id}", headers = { Cookie = "PHPSESSID={sid}" }, times = 20 }
+race = { request = "POST /cart/coupon", body = "id={id}", headers = { Cookie = "PHPSESSID={sid}" }, refused = 409, times = 20 }
 after = { request = "GET /cart?id={id}", expect = "discount == 10" }
 ```
 
@@ -172,6 +173,7 @@ With one session for all requests and a probe without that session, the result i
 | `status` | all | The status that is good, or a list. Any 2xx without it. In `race` it is what counts as accepted |
 | `save` | `before` | Names for later: `"code"`, `["code", "cart"]`, or `{ id = "cart.id", sid = "cookie:session", token = "header:x-csrf" }` |
 | `each` | `before` | `true` runs it once for each racing request, which then has values of its own |
+| `refused` | `race` | The status of a proper refusal by the rule under test, or a list. Without it a refusal is not told apart from a limit in front of the application, and the case is not held |
 | `times` | `race` | How many of this request. All together 2 to 30 |
 | `expect` | `after` | What must be true of the JSON answer |
 | `wait` | `after` | Seconds to wait first, for work that goes on after the answer |
@@ -189,8 +191,8 @@ before = [
   { request = "POST /test/login", each = true, save = { sid = "cookie:session" } },
 ]
 race = [
-  { request = "POST /cart/{cart}/items", headers = { Cookie = "session={sid}" }, json = { item = 7 }, times = 10 },
-  { request = "POST /cart/{cart}/pay", headers = { Cookie = "session={sid}" } },
+  { request = "POST /cart/{cart}/items", headers = { Cookie = "session={sid}" }, json = { item = 7 }, refused = 409, times = 10 },
+  { request = "POST /cart/{cart}/pay", headers = { Cookie = "session={sid}" }, refused = 409 },
 ]
 after = { request = "GET /test/cart/{cart}", expect = "paid == total" }
 ```
@@ -203,7 +205,7 @@ PHP handles requests with the same session one after another, which hides a faul
 - run: racewindow run races.toml --junit report.xml
 ```
 
-`--dry-run` shows what would be sent and sends nothing. `--json` prints one document, `--junit` writes a report in which `not tested` is an error, because most pipelines show a skipped test as fine. `--verbose` names every request on standard error. Saved cookies and headers, values from the environment and everything that goes into a header are hidden in all output, and answers are never printed, except for the values that `expect` compares.
+`--dry-run` shows what would be sent and sends nothing. `--json` prints one document, `--junit` writes a report in which `not tested` is an error, because most pipelines show a skipped test as fine. `--verbose` names every request on standard error. Values of saved cookies and headers, values from the environment and what goes into a header are hidden in all output, but never the names of headers and cookies, and a plain number only when it is saved or comes from the environment, and answers are never printed, except for the values that `expect` compares.
 
 The JSON document has `format`, `racewindow`, `target`, `address`, `http`, `started`, `exit_code` and `cases`. Each case has:
 

@@ -37,6 +37,24 @@ class Secrets:
                 self.known |= {part, unquote(part), unquote_plus(part), quote(part, safe="")}
                 self.known.add(quote_plus(part))
 
+    def add_header(self, name: str, value: str) -> None:
+        """What a header carries is secret, but not its name, and not a plain number."""
+        if name.lower() == "cookie":
+            values = [pair.partition("=")[2].strip() for pair in value.split(";")]
+        else:
+            values = [value, value.partition(" ")[2]]
+        for one in values:
+            if one and not one.isdecimal():
+                self.add_whole(one)
+
+    def add_whole(self, text: str) -> None:
+        """This text and nothing of its parts."""
+        if SHORTEST_WHOLE <= len(text) < SHORTEST_SECRET:
+            self.short.add(text)
+        elif len(text) >= SHORTEST_SECRET:
+            self.known |= {text, unquote(text), unquote_plus(text), quote(text, safe="")}
+            self.known.add(quote_plus(text))
+
     def hide(self, text: str) -> str:
         """A secret in the text is covered, and so is a text that is part of a secret."""
         if len(text) >= SHORTEST_SECRET and any(text in secret for secret in self.known):
