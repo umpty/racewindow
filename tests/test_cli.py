@@ -1,3 +1,4 @@
+import datetime
 import json
 import os
 import subprocess
@@ -12,6 +13,8 @@ from pathlib import Path
 import pytest
 from tests.program import SCRIPT, Program, case, pay
 from tests.servers import Served, listen, raw, serve, serve_two, shop_in
+
+from racewindow import cli
 
 type Start = Callable[[AbstractContextManager[Served]], Served]
 
@@ -311,3 +314,21 @@ def test_fails_without_output() -> None:
     done = subprocess.run(["/bin/sh", "-c", '"$0" >&-', SCRIPT], check=False, capture_output=True)
     assert done.returncode == 1
     assert done.stderr.endswith(b": there is no standard output\n")
+
+
+def test_an_agreement_that_ends_while_it_runs_stops_before_the_next_request(
+    shop: Served,
+    program: Program,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    last = datetime.date(2026, 12, 30)
+    path = program.write(shop.target, case("coupon"))
+    agreement = f'\n[agreement]\nhost = "127.0.0.1"\nby = "Kim, operations"\nuntil = {last}\n'
+    path.write_text(path.read_text() + agreement)
+    dates = iter([last, last])
+    monkeypatch.setattr(cli, "today", lambda: next(dates, last + datetime.timedelta(days=1)))
+    monkeypatch.setattr(sys, "argv", ["racewindow", "run", str(path)])
+    assert cli.main() == 2
+    assert "ended on 2026-12-30" in capsys.readouterr().err
+    assert shop.shop.seen == []
