@@ -1,0 +1,240 @@
+"""Decides what a number of rounds shows. Knows nothing of files or connections."""
+
+from collections import Counter
+from collections.abc import Iterable, Sequence
+from dataclasses import dataclass, field
+from enum import StrEnum
+from statistics import median
+
+from racewindow.expect import Difference
+
+SHORTEST_PROBE = 0.1
+LEAST_AT_ONCE = 1.5
+CONFIDENCE = 0.95
+
+NO_PROBE = "nothing shows that the server handles two requests at the same time"
+ONE_BY_ONE = "the server handled the probes one after another"
+SHORT_PROBE = "the probe does not wait long enough in the application to prove anything"
+UNANSWERED_PROBE = "the server did not answer every probe when they came together"
+HINTS = {
+    UNANSWERED_PROBE: "look at the number of workers or threads, and at timeout in the file",
+    NO_PROBE: "add a probe to the file: a request that waits 200 ms in your application",
+    ONE_BY_ONE: "start the application with as many workers or threads as in production",
+    SHORT_PROBE: "let it wait 200 ms longer than the other requests take",
+}
+
+type Span = tuple[float, float]
+
+
+class Verdict(StrEnum):
+    HELD = "held"
+    BROKEN = "broken"
+    NOT_TESTED = "not tested"
+    ERROR = "error"
+
+
+class Evidence(StrEnum):
+    """What showed that the server handles more than one request at a time."""
+
+    TIMES = "times"
+    PROBE = "probe"
+
+
+@dataclass(frozen=True, slots=True)
+class Round:
+    """What one round showed."""
+
+    sent: int
+    accepted: int
+    unanswered: int
+    limited: int
+    failed: int
+    together: int
+    """How many requests were under way at the same time, seen from here."""
+    spread: float
+    """Seconds in which the held back bytes left."""
+    handled: int | None = None
+    """How many the server handled at the same time by its own clock."""
+    arrived: float | None = None
+    """Seconds in which they reached the application by its own clock."""
+    differences: tuple[Difference, ...] = ()
+
+    @property
+    def is_broken(self) -> bool:
+        return bool(self.differences)
+
+    @property
+    def flaw(self) -> str | None:
+        """Why this round says nothing when it holds."""
+        if self.unanswered:
+            return "a request got no complete answer"
+        if self.accepted == 0:
+            return "no request was accepted"
+        if self.together < 2:  # noqa: PLR2004 - two make a race
+            if self.limited:
+                return "all but one request came back with 429, 502, 503 or 504"
+            return "the requests were not under way at the same time"
+        if self.handled is not None and self.handled < 2:  # noqa: PLR2004 - two make a race
+            return "the server handled the requests one after another"
+        return None
+
+
+@dataclass(frozen=True, slots=True)
+class Result:
+    name: str
+    verdict: Verdict
+    reason: str = ""
+    planned: int = 0
+    rounds: tuple[Round, ...] = ()
+    in_turn: tuple[Difference, ...] = ()
+    """What did not hold when the requests came one after another."""
+    evidence: Evidence | None = None
+    at_once: int | None = None
+    hint: str = ""
+    """What to do about a case that was not tested."""
+    repair: str | None = None
+    skipped: Counter[str] = field(default_factory=Counter)
+
+    @property
+    def broken(self) -> int:
+        return sum(one.is_broken for one in self.rounds)
+
+    @property
+    def counted(self) -> int:
+        return sum(one.flaw is None for one in self.rounds)
+
+    @property
+    def first_broken(self) -> Round | None:
+        return next((one for one in self.rounds if one.is_broken), None)
+
+    @property
+    def spread(self) -> float | None:
+        return median(one.spread for one in self.rounds) if self.rounds else None
+
+    @property
+    def arrived(self) -> float | None:
+        known = [one.arrived for one in self.rounds if one.arrived is not None]
+        return median(known) if known else None
+
+    @property
+    def missed(self) -> float | None:
+        """A fault that shows in a larger part of the rounds would have been seen, 95% sure."""
+        if self.verdict is not Verdict.HELD:
+            return None
+        return float(1 - (1 - CONFIDENCE) ** (1 / self.counted))
+
+
+def most_at_once(spans: Iterable[Span]) -> int:
+    """The largest number of spans that share a moment. Touching ends do not count."""
+    edges = sorted(
+        (moment, change)
+        for start, end in spans
+        if start < end
+        for moment, change in ((start, 1), (end, -1))
+    )
+    now = most = 0
+    for _, change in edges:
+        now += change
+        most = max(most, now)
+    return most
+
+
+@dataclass(frozen=True, slots=True)
+class Probe:
+    """How long a waiting request took alone, and how long a group of them took."""
+
+    alone: tuple[float, ...]
+    together: float
+    count: int
+    delay: float
+    """The time of the fastest other request, which is the most that the way there can take."""
+    unanswered: int = 0
+
+    @property
+    def work(self) -> float:
+        return max(0.0, min(self.alone) - self.delay)
+
+    @property
+    def flaw(self) -> str | None:
+        if self.work < SHORTEST_PROBE:
+            return SHORT_PROBE
+        if self.unanswered:
+            return UNANSWERED_PROBE
+        if self.ratio < LEAST_AT_ONCE:
+            return ONE_BY_ONE
+        return None
+
+    @property
+    def ratio(self) -> float:
+        """One after another, the group cannot be faster than the work of all of them."""
+        return self.count * self.work / self.together if self.together else 0.0
+
+    @property
+    def at_once(self) -> int:
+        return max(2, min(self.count, round(self.ratio)))
+
+
+@dataclass
+class Facts:
+    """Everything a case brought to light, for the verdict."""
+
+    name: str
+    planned: int
+    rounds: list[Round] = field(default_factory=list)
+    in_turn: tuple[Difference, ...] = ()
+    probe: Probe | None = None
+    never_accepted: Sequence[str] = ()
+    problem: str | None = None
+    """Why the case could not go on."""
+    obstacle: str | None = None
+    """Why the case tests nothing."""
+    repair: str = ""
+
+
+def judge(facts: Facts) -> Result:
+    rounds = tuple(facts.rounds)
+    flaws = Counter(one.flaw for one in rounds if one.flaw is not None)
+    evidence, at_once, doubt = shown(facts)
+    verdict, reason = Verdict.HELD, ""
+    if facts.in_turn or any(one.is_broken for one in rounds):
+        verdict, reason = Verdict.BROKEN, facts.problem or ""
+    elif facts.problem:
+        verdict, reason = Verdict.ERROR, facts.problem
+    elif untested := facts.obstacle or missing(facts, flaws) or doubt:
+        verdict, reason = Verdict.NOT_TESTED, untested
+    return Result(
+        name=facts.name,
+        verdict=verdict,
+        reason=reason,
+        planned=facts.planned,
+        rounds=rounds,
+        in_turn=facts.in_turn,
+        evidence=evidence,
+        at_once=at_once,
+        hint=HINTS.get(reason, "") if verdict is Verdict.NOT_TESTED else "",
+        repair=facts.repair if verdict is Verdict.BROKEN else None,
+        skipped=flaws,
+    )
+
+
+def missing(facts: Facts, flaws: Counter[str]) -> str:
+    """Why the rounds say too little. Empty when they say enough."""
+    if facts.never_accepted:
+        return f"{', '.join(facts.never_accepted)} was never accepted"
+    if flaws.total() * 2 > len(facts.rounds):
+        [(flaw, times)] = flaws.most_common(1)
+        return f"in {times} of {len(facts.rounds)} rounds {flaw}"
+    return ""
+
+
+def shown(facts: Facts) -> tuple[Evidence | None, int | None, str]:
+    """What shows that the server handles requests at the same time, or why nothing does."""
+    known = [one.handled for one in facts.rounds if one.handled is not None]
+    if known and len(known) == len(facts.rounds):
+        most = int(median(known))
+        return (Evidence.TIMES, most, "") if most > 1 else (None, None, ONE_BY_ONE)
+    if facts.probe is None:
+        return None, None, NO_PROBE
+    if facts.probe.flaw:
+        return None, None, facts.probe.flaw
+    return Evidence.PROBE, facts.probe.at_once, ""

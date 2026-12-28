@@ -1,0 +1,346 @@
+"""Runs one case: once in turn, then together in every round, and looks at the state after each."""
+
+import json
+import re
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from decimal import Decimal
+from typing import Protocol
+
+from racewindow import expect
+from racewindow.clean import Secrets, clean, plain
+from racewindow.errors import CaseError
+from racewindow.exchange import Answer, Exchange, Request
+from racewindow.expect import Difference
+from racewindow.fill import NUMBER, UNIQUE, Tree, as_is, fill, in_form, in_path, unique
+from racewindow.judge import Facts, Probe, Result, Round, Span, judge, most_at_once
+from racewindow.plan import FORM_TYPE, Before, Case, Save, Source, Step
+
+TIMES_HEADER = "racewindow-handled"
+TIME = re.compile(r"\d{1,12}(?:\.\d{1,9})?", re.ASCII)
+LATEST_TIME = 10**11
+NOT_HANDLED = frozenset({429, 502, 503, 504})
+SERVER_FAULT = 500
+LONGEST_PAUSE = 60
+OPEN_HEADERS = frozenset(
+    {"accept", "accept-language", "accept-encoding", "cache-control", "content-type"}
+    | {"user-agent", "origin", "referer", "x-requested-with", "pragma"}
+)
+SECRET_NAME = re.compile(
+    r"token|secret|passw|session|csrf|xsrf|jwt|auth|api_?key|^sid$", re.IGNORECASE
+)
+REPAIR_ONCE = (
+    "make the check and the write one step: a unique index on what may exist once, "
+    "or an UPDATE that only matches while it is unused"
+)
+REPAIR_LIMIT = (
+    "make the check and the write one step: an UPDATE with the limit in its WHERE and a look at "
+    "the number of changed rows, or SELECT ... FOR UPDATE before the check"
+)
+REPAIR_TWO = (
+    "let both requests lock the same row before they read, with SELECT ... FOR UPDATE, "
+    "or write only while the other has not happened yet"
+)
+
+
+class Sender(Protocol):
+    def one(self, request: Request) -> Answer: ...
+    def together(self, requests: Sequence[Request]) -> Exchange: ...
+
+
+class Pacer(Protocol):
+    def wait(self) -> None: ...
+    def later(self, seconds: float) -> None: ...
+
+
+@dataclass
+class Around:
+    """What a case needs of the world."""
+
+    client: Sender
+    pace: Pacer
+    secrets: Secrets
+    environment: Mapping[str, str]
+    agent: str
+    sleep: Callable[[float], None]
+    may_go_on: Callable[[], None]
+    log: Callable[[str, str], None]
+    progress: Callable[[str], None]
+
+
+@dataclass
+class Values:
+    """What was saved: once for the round, and for each racing request on its own."""
+
+    shared: dict[str, object]
+    own: list[dict[str, object]]
+
+    def of(self, index: int) -> dict[str, object]:
+        return {**self.shared, **self.own[index], NUMBER: index + 1}
+
+
+@dataclass
+class Runner:
+    case: Case
+    rounds: int
+    around: Around
+    accepted: set[str] = field(default_factory=set)
+    delays: list[float] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        self.facts = Facts(self.case.name, self.rounds, repair=repair(self.case))
+
+    def run(self) -> Result:
+        case, facts = self.case, self.facts
+        try:
+            self.turn(facts)
+            if not facts.in_turn and facts.obstacle is None:
+                self.measure(facts)
+                for number in range(1, self.rounds + 1):
+                    broken = sum(one.is_broken for one in facts.rounds)
+                    self.around.progress(
+                        f"{case.name}  round {number} of {self.rounds}, {broken} broken"
+                    )
+                    facts.rounds.append(self.round())
+        except CaseError as error:
+            return self.ended(str(error))
+        facts.never_accepted = sorted({one.shown for one in case.race} - self.accepted)
+        return judge(facts)
+
+    def ended(self, reason: str) -> Result:
+        """What is known when the case could not go on."""
+        done = len(self.facts.rounds)
+        self.facts.problem = f"{reason}, after {done} of {self.rounds} rounds" if done else reason
+        return judge(self.facts)
+
+    def turn(self, facts: Facts) -> None:
+        """Everything one after another. Has to hold, or it is no matter of a race."""
+        self.around.progress(f"{self.case.name}  one after another")
+        values = self.prepare()
+        answers = []
+        for step, request in self.requests(values):
+            answer = self.send(step, request)
+            self.count(step, answer)
+            answers.append(step.accepts(answer.status))
+        facts.in_turn = self.check(values)
+        if not any(answers):
+            facts.obstacle = "no request was accepted, also one after another"
+
+    def measure(self, facts: Facts) -> None:
+        """Sends the request that waits: alone, together and alone again."""
+        step = self.case.probe
+        if step is None:
+            return
+        self.around.progress(f"{self.case.name}  probe")
+        values = self.prepare()
+        delay = min(self.delays)
+        requests = [self.request(step, values.of(index)) for index in range(self.case.together)]
+        alone = [self.probe(step, requests[index]) for index in range(2)]
+        self.around.may_go_on()
+        self.around.pace.wait()
+        exchange = self.around.client.together(requests)
+        for answer in exchange.answers:
+            self.note(step, answer)
+            if answer.is_complete:
+                self.succeeded(step, answer)
+        alone.append(self.probe(step, requests[-1]))
+        if any(answer.header("age") for answer in exchange.answers):
+            raise CaseError(f"{step.shown} was answered from a cache, and proves nothing")
+        started = min(answer.released for answer in exchange.answers)
+        ended = max(answer.done or started for answer in exchange.answers)
+        unanswered = sum(not answer.is_complete for answer in exchange.answers)
+        facts.probe = Probe(tuple(alone), (ended - started) / 1e9, len(requests), delay, unanswered)
+
+    def probe(self, step: Step, request: Request) -> float:
+        answer = self.send(step, request)
+        self.succeeded(step, answer)
+        return answer.seconds
+
+    def round(self) -> Round:
+        values = self.prepare()
+        pairs = self.requests(values)
+        self.around.may_go_on()
+        self.around.pace.wait()
+        exchange = self.around.client.together([request for _, request in pairs])
+        for (step, _), answer in zip(pairs, exchange.answers, strict=True):
+            self.note(step, answer)
+            self.count(step, answer)
+        self.back_off(exchange.answers)
+        steps = [step for step, _ in pairs]
+        differences = self.check(values)
+        return seen(steps, exchange, differences)
+
+    def prepare(self) -> Values:
+        """Makes a fresh state. When that fails the state is unknown, and the case ends."""
+        values = Values(
+            {**self.around.environment, UNIQUE: unique()},
+            [{} for _ in range(self.case.together)],
+        )
+        for step in self.case.before:
+            if step.is_for_each:
+                for index in range(self.case.together):
+                    values.own[index] |= self.saved(step, values.of(index))
+            else:
+                values.shared |= self.saved(step, values.shared)
+        return values
+
+    def saved(self, step: Before, values: Mapping[str, object]) -> dict[str, object]:
+        answer = self.send(step, self.request(step, values))
+        self.succeeded(step, answer)
+        found = {}
+        for one in step.saves:
+            found[one.name] = value = taken(one, answer, step)
+            if one.source is not Source.FIELD or SECRET_NAME.search(f"{one.name} {one.key}"):
+                self.around.secrets.add(str(value))
+        return found
+
+    def check(self, values: Values) -> tuple[Difference, ...]:
+        found: list[Difference] = []
+        for step in self.case.after:
+            if step.wait:
+                self.around.sleep(step.wait)
+            answer = self.send(step, self.request(step, values.shared))
+            self.succeeded(step, answer)
+            content = expect.document(bytes(answer.body), step.shown)
+            found += expect.differences(step.expectation, content, values.shared, step.shown)
+        return tuple(found)
+
+    def requests(self, values: Values) -> list[tuple[Step, Request]]:
+        steps = [one for one in self.case.race for _ in range(one.times)]
+        return [(step, self.request(step, values.of(index))) for index, step in enumerate(steps)]
+
+    def request(self, step: Step, values: Mapping[str, object]) -> Request:
+        headers = {"user-agent": self.around.agent, "accept": "*/*"}
+        for name, value in step.headers:
+            headers[name] = fill(value, values)
+            if name not in OPEN_HEADERS:
+                self.around.secrets.add(headers[name])
+        for value in self.around.environment.values():
+            self.around.secrets.add(value)
+        body = None
+        if isinstance(step.body, Tree):
+            body = as_json(step.body.filled(values)).encode()
+        elif step.body is not None:
+            is_form = headers["content-type"].partition(";")[0].strip().lower() == FORM_TYPE
+            body = fill(step.body, values, in_form if is_form else as_is).encode()
+        return Request(step.method, fill(step.path, values, in_path), tuple(headers.items()), body)
+
+    def send(self, step: Step, request: Request) -> Answer:
+        self.around.may_go_on()
+        try:
+            answer = self.around.client.one(request)
+        except CaseError as error:
+            raise CaseError(f"{step.shown}: {error}") from None
+        self.note(step, answer)
+        if answer.fault:
+            raise CaseError(f"{step.shown}: {answer.fault}")
+        self.delays.append(answer.seconds)
+        return answer
+
+    def note(self, step: Step, answer: Answer) -> None:
+        said = answer.fault or f"{answer.status} in {answer.seconds * 1000:.1f} ms"
+        self.around.log(self.case.name, f"{step.shown}  {said}")
+
+    def count(self, step: Step, answer: Answer) -> None:
+        if step.accepts(answer.status) and answer.is_complete:
+            self.accepted.add(step.shown)
+
+    def succeeded(self, step: Step, answer: Answer) -> None:
+        if answer.fault:
+            raise CaseError(f"{step.shown}: {answer.fault}")
+        if not step.accepts(answer.status):
+            wanted = " or ".join(map(str, sorted(step.statuses))) if step.statuses else "2xx"
+            raise CaseError(f"{step.shown} answered {answer.status}, expected {wanted}")
+
+    def back_off(self, answers: Sequence[Answer]) -> None:
+        waits = [
+            int(value)
+            for answer in answers
+            if answer.status in NOT_HANDLED
+            for value in answer.header("retry-after")
+            if re.fullmatch(r"\d{1,9}", value, re.ASCII)
+        ]
+        if waits:
+            if max(waits) > LONGEST_PAUSE:
+                raise CaseError(f"the server asks for a pause of {max(waits)} s")
+            self.around.pace.later(max(waits))
+
+
+def seen(steps: Sequence[Step], exchange: Exchange, differences: tuple[Difference, ...]) -> Round:
+    answers = exchange.answers
+    spans = [
+        (answer.released, answer.arrived)
+        for answer in answers
+        if answer.is_complete and answer.arrived is not None and answer.status not in NOT_HANDLED
+    ]
+    times = [span for answer in answers if (span := handled(answer)) is not None]
+    return Round(
+        sent=len(answers),
+        accepted=sum(
+            step.accepts(answer.status) and answer.is_complete
+            for step, answer in zip(steps, answers, strict=True)
+        ),
+        unanswered=sum(not answer.is_complete for answer in answers),
+        limited=sum(answer.status in NOT_HANDLED for answer in answers),
+        failed=sum(
+            (answer.status or 0) >= SERVER_FAULT and answer.status not in NOT_HANDLED
+            for answer in answers
+        ),
+        together=most_at_once(spans),
+        spread=exchange.spread / 1e9,
+        handled=most_at_once(times) if len(times) > 1 else None,
+        arrived=max(times)[0] - min(times)[0] if len(times) > 1 else None,
+        differences=differences,
+    )
+
+
+def handled(answer: Answer) -> Span | None:
+    """When the application began and ended, by its own clock, if it says so."""
+    values = answer.header(TIMES_HEADER)
+    if not values or answer.status in NOT_HANDLED:
+        return None
+    parts = values[0].split()
+    if len(values) == 1 and len(parts) == 2 and all(map(TIME.fullmatch, parts)):  # noqa: PLR2004 - begin and end
+        start, end = map(float, parts)
+        if start <= end < LATEST_TIME:
+            return start, end
+    raise CaseError(
+        "the header Racewindow-Handled has to be two times in seconds, the begin and the end"
+    )
+
+
+def taken(one: Save, answer: Answer, step: Step) -> object:
+    """The value that a step saves from its answer."""
+    if one.source is Source.HEADER:
+        if found := answer.header(one.key.lower()):
+            return found[0]
+        raise CaseError(f"the answer of {step.shown} has no header {clean(one.key)}")
+    if one.source is Source.COOKIE:
+        for line in reversed(answer.header("set-cookie")):
+            name, sign, value = line.partition(";")[0].partition("=")
+            if sign and name.strip() == one.key:
+                return value.strip()
+        raise CaseError(f"the answer of {step.shown} sets no cookie {clean(one.key)}")
+    if one.path is None:
+        raise CaseError(f"nothing says where {clean(one.name)} is")
+    return expect.follow(one.path, expect.document(bytes(answer.body), step.shown), step.shown)
+
+
+def as_json(content: object) -> str:
+    """JSON in which a number keeps the digits it had."""
+    if isinstance(content, dict):
+        parts = (f"{json.dumps(str(name))}: {as_json(one)}" for name, one in content.items())
+        return f"{{{', '.join(parts)}}}"
+    if isinstance(content, list):
+        return f"[{', '.join(map(as_json, content))}]"
+    if isinstance(content, int | Decimal) and not isinstance(content, bool):
+        return plain(content)
+    return json.dumps(content)
+
+
+def repair(case: Case) -> str:
+    if len(case.race) > 1:
+        return REPAIR_TWO
+    if any(one.expectation.is_limit for one in case.after):
+        return REPAIR_LIMIT
+    return REPAIR_ONCE
