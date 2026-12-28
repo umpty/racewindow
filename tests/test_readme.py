@@ -25,10 +25,12 @@ def blocks(language: str) -> list[str]:
 
 
 def test_every_example_is_a_good_file() -> None:
-    whole, agreement, pay = blocks("toml")
+    whole, locked, agreement, pay = blocks("toml")
     assert parse(whole, TODAY).cases[0].together == 20
     assert parse(f"{agreement}\n{whole.partition('\n\n')[2]}", TODAY).agreement is not None
     assert parse(f'target = "http://localhost"\n{pay}', TODAY).cases[0].together == 11
+    [shared] = parse(f'target = "http://localhost"\n{locked}', TODAY).cases
+    assert shared.probe is not None
 
 
 def test_names_every_key() -> None:

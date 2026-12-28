@@ -17,6 +17,7 @@ from pathlib import Path
 import pytest
 from tests.program import SCRIPT, Program, case
 from tests.servers import Served, listen, raw, serve, serve_two, shop_in
+from tests.shop import Reply, reply
 
 type Start = Callable[[AbstractContextManager[Served]], Served]
 
@@ -413,3 +414,75 @@ def test_ignores_a_proxy_of_the_environment(shop: Served, program: Program) -> N
     proxy = "http://127.0.0.1:9"
     code, _ = program.json(path, http_proxy=proxy, HTTP_PROXY=proxy, ALL_PROXY=proxy)
     assert code == 1
+
+
+def test_a_shop_that_refuses_a_crowd_is_not_broken(
+    tmp_path: Path, start: Start, program: Program
+) -> None:
+    """The coupon is used by nobody then, which is another state than expected too."""
+    shop = shop_in(tmp_path)
+    answer = shop.answer
+    coupons: list[str] = []
+
+    def crowded(method: str, target: str, body: bytes) -> Reply:
+        coupons.extend([target] * ("coupon" in target))
+        is_crowd = "coupon" in target and len(coupons) > 20
+        return reply(503, {}) if is_crowd else answer(method, target, body)
+
+    shop.answer = crowded  # type: ignore[method-assign]  # the same, and refuses a crowd
+    served = start(serve(shop))
+    done = program.run("run", program.write(served.target, case("coupon", "repaired"), probe=""))
+    assert done.returncode == 3
+    assert "no request was accepted" in done.stdout
+    assert "the state was wrong after that: discount is 0, expected 10" in done.stdout
+
+
+def test_two_requests_to_one_place_are_told_apart(shop: Served, program: Program) -> None:
+    race = 'race = [{ request = "POST /repaired/coupon", body = "id={id}", times = 5 },'
+    race += ' { request = "POST /repaired/coupon", body = "id={id}", status = 418, times = 5 }]\n'
+    text = re.sub(r"race = .*\n", race, case("coupon", "repaired"))
+    code, found = program.json(program.write(shop.target, text))
+    assert code == 4
+    assert found["coupon"]["summary"] == "POST /repaired/coupon was never accepted"
+
+
+def test_a_probe_through_the_same_lock_shows_that_the_race_is_hidden(
+    tmp_path: Path, start: Start, program: Program
+) -> None:
+    """The session file of PHP: the action and a probe with that session wait for each other."""
+    shop = shop_in(tmp_path, pause=0.02)
+    lock = threading.Lock()
+    answer = shop.answer
+
+    def in_turn(method: str, target: str, body: bytes) -> object:
+        if "/faulty/" not in target and "session=" not in target:
+            return answer(method, target, body)
+        with lock:
+            return answer(method, target, body)
+
+    shop.answer = in_turn  # type: ignore[assignment, method-assign]  # the same with a lock
+    served = start(serve(shop))
+    text = case("coupon").replace(
+        "[case.coupon]\n", '[case.coupon]\nprobe = { request = "GET /wait?session={id}" }\n'
+    )
+    code, found = program.json(program.write(served.target, text))
+    assert (code, found["coupon"]["verdict"]) == (4, "not_tested")
+    assert found["coupon"]["summary"] == "the server handled the probes one after another"
+
+
+def test_a_shared_cookie_that_the_probe_does_not_use_is_not_held(
+    shop: Served, program: Program
+) -> None:
+    """Only a probe with the cookie would show a lock on the session, as PHP has."""
+    text = case("coupon", "repaired").replace(
+        "race = { ", 'race = { headers = { Cookie = "s=1" }, '
+    )
+    done = program.run("run", "--json", program.write(shop.target, text))
+    found = json.loads(done.stdout)["cases"][0]
+    assert (done.returncode, found["verdict"]) == (4, "not_tested")
+    assert found["summary"] == "the racing requests share a cookie, and the probe does not use it"
+    probe = 'probe = { request = "GET /wait", headers = { Cookie = "s=1" } }\n'
+    done = program.run("run", program.write(shop.target, text, probe=probe))
+    assert done.returncode == 0
+    each = text.replace('Cookie = "s=1"', 'Cookie = "s={n}"')
+    assert program.run("run", program.write(shop.target, each)).returncode == 0

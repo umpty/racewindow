@@ -59,7 +59,7 @@ racewindow run examples/shop.toml
 | held | 0 | Every round that counted ended as expected, and the server was seen handling requests at the same time |
 | BROKEN | 1 | What had to be true was not, in at least one round |
 | | 2 | Wrong usage, or a file that is refused. Nothing was sent |
-| error | 3 | The case could not be finished. The reason is next to it |
+| error | 3 | The case could not be finished, or the state was wrong while a request got no answer or none was accepted. The reason is next to it |
 | not tested | 4 | Nothing broke, and nothing shows that it could have |
 
 With several cases 1 goes before 3, and 3 before 4. After a signal the exit code is 128 plus its number, and what was found until then is still printed.
@@ -74,7 +74,18 @@ A server that handles one request at a time never shows the fault, and neither d
 - At least two requests were under way at the same moment, each complete and not answered yet, and at least one was accepted. Rounds without that do not count, and are named.
 - The server handles more than one request at a time. That takes a `probe`: a request that waits 200 ms in your application. Twenty of them together have to be clearly faster than one after another.
 
-Let the probe wait where your action waits, which is mostly the database: `SELECT pg_sleep(0.2)`. Start the application for the test with as many workers or threads as in production: the development server of many frameworks has one.
+Let the probe wait where your action waits, which is mostly the database: `SELECT pg_sleep(0.2)`. Let it go through the same door as the action, and when all racing requests send the same `Cookie` the probe has to send it too, or the case is not held. When a lock in front of your code, such as the session file of PHP, makes requests with one session wait for each other, only a probe with that session shows it. A probe can use the saved names of its case, so put it in the case:
+
+```toml
+[case.coupon]
+probe = { request = "GET /wait?session=1", headers = { Cookie = "PHPSESSID={sid}" } }
+before = [
+  { request = "POST /new", save = "id" },
+  { request = "POST /login", save = { sid = "cookie:PHPSESSID" } },
+]
+race = { request = "POST /cart/coupon", body = "id={id}", headers = { Cookie = "PHPSESSID={sid}" }, times = 20 }
+after = { request = "GET /cart?id={id}", expect = "discount == 10" }
+``` Start the application for the test with as many workers or threads as in production: the development server of many frameworks has one.
 
 Better than a probe is the clock of the application itself. When the answers to the racing requests have the header `Racewindow-Handled`, with the begin and the end in seconds, the output tells how close together the requests really reached your code, and only rounds in which it handled two at once count:
 
@@ -113,6 +124,22 @@ Without it, `sent within` is the time between the first and the last request lea
 
 The requests are real. When the action pays or mails, let your test environment do that with a stand-in. A local port that is forwarded to another machine looks like this machine.
 
+### Tried on
+
+`make frameworks` runs a small shop with a coupon that may be used once, faulty and repaired, in a container for each (20 rounds, 20 requests, 127.0.0.1 only):
+
+| Server | Faulty | Repaired |
+|---|---|---|
+| PHP 8.2 under Apache (prefork), sessions | BROKEN | held |
+| The same, one session for all requests, probe with that session | not tested | |
+| The same, a session for each request | BROKEN | held |
+| `php -S`, which has one process | not tested | |
+| Node 24 | BROKEN | held |
+| Flask under gunicorn, 2 workers of 16 threads | BROKEN | held |
+| Flask development server without threads | not tested | |
+
+With one session for all requests and a probe without that session, the result is `not tested` too: the output says that the racing requests share a cookie that the probe does not use.
+
 ## Configuration
 
 | Key | Default | |
@@ -125,7 +152,7 @@ The requests are real. When the action pays or mails, let your test environment 
 | `ca` | | A file with the certificate of your own authority. Certificates are always checked |
 | `headers` | | For every request of the file. Also possible in a case and in a request |
 | `agreement` | | See above |
-| `case.<name>` | | `before`, `race`, `after` and `headers` |
+| `case.<name>` | | `before`, `race`, `after`, `headers` and a `probe` of its own |
 
 `before`, `race` and `after` are one request or a list of them. Each request has:
 
@@ -179,7 +206,7 @@ The JSON document has `format`, `racewindow`, `target`, `address`, `http`, `star
 | `sent_within_ms`, `arrived_within_ms` | Median, the second by the clock of the application |
 | `handled_at_once`, `evidence` | At least so many, known from `probe` or `times` |
 | `chance_not_excluded` | A fault that shows in a smaller part of the rounds may have been missed (95 percent) |
-| `rounds` | For each round `broken`, `found`, `not_counted`, `sent`, `accepted`, `unanswered`, `server_errors`, `limited`, `sent_within_ms`, `arrived_within_ms`, `under_way_at_once` and `handled_at_once` |
+| `rounds` | For each round `broken`, `unclear`, `found`, `not_counted`, `sent`, `accepted`, `unanswered`, `server_errors`, `limited`, `sent_within_ms`, `arrived_within_ms`, `under_way_at_once` and `handled_at_once` |
 
 ## How the requests arrive together
 

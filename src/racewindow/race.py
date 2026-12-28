@@ -2,6 +2,7 @@
 
 import json
 import re
+from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from decimal import Decimal
@@ -84,8 +85,9 @@ class Runner:
     case: Case
     rounds: int
     around: Around
-    accepted: set[str] = field(default_factory=set)
+    accepted: set[int] = field(default_factory=set)
     delays: list[float] = field(default_factory=list)
+    probe_apart: bool = False
 
     def __post_init__(self) -> None:
         self.facts = Facts(self.case.name, self.rounds, repair=repair(self.case))
@@ -104,7 +106,9 @@ class Runner:
                     facts.rounds.append(self.round())
         except CaseError as error:
             return self.ended(str(error))
-        facts.never_accepted = sorted({one.shown for one in case.race} - self.accepted)
+        facts.never_accepted = [
+            one.shown for index, one in enumerate(case.race) if index not in self.accepted
+        ]
         return judge(facts)
 
     def ended(self, reason: str) -> Result:
@@ -117,20 +121,28 @@ class Runner:
         """Everything one after another. Has to hold, or it is no matter of a race."""
         self.around.progress(f"{self.case.name}  one after another")
         values = self.prepare()
-        answers = []
+        refused: Counter[int] = Counter()
+        is_accepted = False
         for step, request in self.requests(values):
             answer = self.send(step, request)
             self.count(step, answer)
-            answers.append(step.accepts(answer.status))
-        facts.in_turn = self.check(values)
-        if not any(answers):
-            facts.obstacle = "no request was accepted, also one after another"
+            if step.accepts(answer.status):
+                is_accepted = True
+            else:
+                refused[answer.status or 0] += 1
+        differences = self.check(values)
+        if is_accepted:
+            facts.in_turn = differences
+            return
+        said = ", ".join(f"{times} times {status}" for status, times in refused.most_common())
+        facts.obstacle = f"no request was accepted, also one after another: {said}"
 
     def measure(self, facts: Facts) -> None:
         """Sends the request that waits: alone, together and alone again."""
         step = self.case.probe
         if step is None:
             return
+        self.probe_apart = self.cookie(step) not in {self.cookie(one) for one in self.case.race}
         self.around.progress(f"{self.case.name}  probe")
         values = self.prepare()
         delay = min(self.delays)
@@ -159,6 +171,9 @@ class Runner:
     def round(self) -> Round:
         values = self.prepare()
         pairs = self.requests(values)
+        cookies = {self.lower(request).get("cookie") for _, request in pairs}
+        if len(cookies) == 1 and None not in cookies and self.probe_apart:
+            self.facts.is_shared = True
         self.around.may_go_on()
         self.around.pace.wait()
         exchange = self.around.client.together([request for _, request in pairs])
@@ -169,6 +184,14 @@ class Runner:
         steps = [step for step, _ in pairs]
         differences = self.check(values)
         return seen(steps, exchange, differences)
+
+    @staticmethod
+    def lower(request: Request) -> dict[str, str]:
+        return {name.lower(): value for name, value in request.headers}
+
+    @staticmethod
+    def cookie(step: Step) -> tuple[str, ...]:
+        return tuple(value for name, value in step.headers if name.lower() == "cookie")
 
     def prepare(self) -> Values:
         """Makes a fresh state. When that fails the state is unknown, and the case ends."""
@@ -243,7 +266,7 @@ class Runner:
 
     def count(self, step: Step, answer: Answer) -> None:
         if step.accepts(answer.status) and answer.is_complete:
-            self.accepted.add(step.shown)
+            self.accepted |= {index for index, one in enumerate(self.case.race) if one is step}
 
     def succeeded(self, step: Step, answer: Answer) -> None:
         if answer.fault:

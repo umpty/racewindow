@@ -7,3 +7,8 @@ prove:
 
 bench:
 	uv run python -m tests.bench
+
+.PHONY: frameworks
+
+frameworks:
+	uv run python -m tests.frameworks

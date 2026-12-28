@@ -29,6 +29,23 @@ def test_reads_a_file() -> None:
     assert (case.together, case.race[0].path, plan.rounds) == (2, "/shop/act", 50)
 
 
+def test_a_case_has_a_probe_of_its_own() -> None:
+    mine = 'probe = { request = "GET /wait?s={id}" }\n'
+    top = (
+        START + 'probe = { request = "GET /wait" }\n' + CASE.replace("before =", mine + "before =")
+    )
+    [case] = parse(top, TODAY).cases
+    assert case.probe is not None
+    assert case.probe.path == "/shop/wait?s={id}"
+    with pytest.raises(UsageError, match="is not saved before it"):
+        parse(
+            START
+            + 'probe = { request = "GET /wait?s={id}" }\n'
+            + CASE.replace('save = "id"', 'save = "other"'),
+            TODAY,
+        )
+
+
 def test_the_environment_is_needed() -> None:
     plan = parse(WHOLE.replace("id={id}", "id={env:RW_ID}"), TODAY)
     assert environment(plan.cases, {"RW_ID": "7"}.__getitem__) == {"env:RW_ID": "7"}

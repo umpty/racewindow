@@ -344,7 +344,7 @@ def read_case(name: str, content: object, top: Table, target: Target) -> Case:
     where = f"case.{name}"
     if not CASE_NAME.fullmatch(name):
         raise UsageError(f"the name of case {clean(name)!r} has to be letters, digits, . _ and -")
-    table = Table(content, where, {"before", "race", "after", "headers"})
+    table = Table(content, where, {"before", "race", "after", "headers", "probe"})
     common = {**headers(top), **headers(table)}
     shared = {"unique"}
     own: set[str] = set()
@@ -385,8 +385,9 @@ def read_case(name: str, content: object, top: Table, target: Target) -> Case:
         raise UsageError(f"{where}.after is missing: say what must be true afterwards")
 
     probe = None
-    if top.get("probe") is not None:
-        inner = Table(top.get("probe"), "probe", STEP_KEYS)
+    chosen = table.get("probe") if table.get("probe") is not None else top.get("probe")
+    if chosen is not None:
+        inner = Table(chosen, "probe", STEP_KEYS)
         probe = Step(*step(inner, target, common))
         known("probe", probe.names, shared | own | {NUMBER}, ())
     return Case(name, tuple(before), tuple(race), tuple(after), probe)
