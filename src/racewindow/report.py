@@ -64,7 +64,7 @@ def summary(result: Result, secrets: Secrets) -> str:
     return result.reason
 
 
-def notes(result: Result) -> list[str]:
+def notes(result: Result, secrets: Secrets) -> list[str]:
     """What else there is to know, each on its own line."""
     found: list[str] = []
     if result.verdict is Verdict.BROKEN:
@@ -73,6 +73,9 @@ def notes(result: Result) -> list[str]:
         if result.repair and not result.in_turn:
             found.append(f"usual repair: {result.repair}")
         return found
+    if (unclear := result.first_unclear) is not None:
+        told = "; ".join(one.told(secrets) for one in unclear.differences)
+        found.append(f"the state was wrong after that: {told}")
     if result.hint:
         found.append(result.hint)
     if result.verdict is Verdict.HELD:
@@ -94,12 +97,13 @@ def lines(result: Result, secrets: Secrets, width: int, *, has_color: bool) -> s
         word = f"\x1b[{COLORS[result.verdict]}m{word}\x1b[0m"
     text = f"{result.name.ljust(width)}  {word}  {secrets.hide(summary(result, secrets))}\n"
     margin = " " * (width + WIDTH + 4)
-    return text + "".join(f"{margin}{secrets.hide(note)}\n" for note in notes(result))
+    return text + "".join(f"{margin}{secrets.hide(note)}\n" for note in notes(result, secrets))
 
 
 def of_round(one: Round, secrets: Secrets) -> dict[str, object]:
     return {
         "broken": one.is_broken,
+        "unclear": one.is_unclear,
         "found": [each.told(secrets) for each in one.differences],
         "not_counted": one.flaw,
         "sent": one.sent,
@@ -120,7 +124,7 @@ def of_case(result: Result, secrets: Secrets) -> dict[str, object]:
         "name": result.name,
         "verdict": result.verdict.value.replace(" ", "_"),
         "summary": secrets.hide(summary(result, secrets)),
-        "notes": [secrets.hide(note) for note in notes(result)],
+        "notes": [secrets.hide(note) for note in notes(result, secrets)],
         "broken_in_turn": bool(result.in_turn),
         "rounds_planned": result.planned,
         "rounds_run": len(result.rounds),
@@ -162,7 +166,7 @@ def junit(about: About, results: Sequence[Result], secrets: Secrets) -> bytes:
     for one in results:
         case = ET.SubElement(suite, "testcase", {"classname": "racewindow", "name": one.name})
         text = secrets.hide(summary(one, secrets))
-        details = "\n".join([text, *(secrets.hide(note) for note in notes(one))])
+        details = "\n".join([text, *(secrets.hide(note) for note in notes(one, secrets))])
         if one.verdict is Verdict.HELD:
             ET.SubElement(case, "system-out").text = details
         else:

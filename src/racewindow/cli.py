@@ -5,6 +5,7 @@ import errno
 import io
 import json
 import os
+import re
 import signal
 import sys
 import time
@@ -71,8 +72,8 @@ class Progress:
 
 
 def rounds(text: str) -> int:
-    if text.isascii() and text.isdecimal() and 1 <= int(text[:5]) <= plans.MOST_ROUNDS:
-        return int(text[:5])
+    if re.fullmatch(r"[1-9][0-9]{0,3}", text) and int(text) <= plans.MOST_ROUNDS:
+        return int(text)
     raise argparse.ArgumentTypeError(f"{text!r} is not a number from 1 to {plans.MOST_ROUNDS}")
 
 

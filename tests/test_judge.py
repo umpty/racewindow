@@ -80,7 +80,7 @@ def test_a_probe_has_to_prove_it(probe: Probe | None, reason: str) -> None:
 
 
 def test_one_broken_round_is_enough_whatever_else_went_wrong() -> None:
-    found = result(one(), one(differences=WRONG, together=1, unanswered=3), probe=None,
+    found = result(one(), one(differences=WRONG, together=1), probe=None,
                    problem="it stopped", never_accepted=["GET /x"])  # fmt: skip
     assert (found.verdict, found.broken) == (Verdict.BROKEN, 1)
     assert found.reason == "it stopped"
@@ -107,3 +107,12 @@ def test_counts_what_shares_a_moment(spans: list[tuple[int, int]]) -> None:
 def test_one_after_another_never_passes(count: int, work: float, delay: float) -> None:
     probe = Probe((work + delay,) * 3, count * work + delay, count, 0)
     assert probe.flaw in {ONE_BY_ONE, SHORT_PROBE}
+
+
+@pytest.mark.parametrize("changes", [{"accepted": 0}, {"unanswered": 1}])
+def test_a_wrong_state_without_a_good_race_is_an_error(changes: dict[str, object]) -> None:
+    """Nothing accepted leaves no discount at all, and that is no coupon used twice."""
+    found = result(one(), one(differences=WRONG, **changes), one())
+    assert (found.verdict, found.broken) == (Verdict.ERROR, 0)
+    assert found.first_unclear is not None
+    assert result(one(differences=WRONG), found.first_unclear).verdict is Verdict.BROKEN

@@ -8,7 +8,8 @@ import time
 from collections.abc import Callable, Sequence
 from contextlib import closing
 from dataclasses import dataclass, field
-from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from socketserver import ThreadingMixIn
 from typing import Any, Protocol, override
 from urllib.parse import parse_qs, urlsplit
 
@@ -261,12 +262,20 @@ def handler(shop: Shop) -> type[BaseHTTPRequestHandler]:
     return Handler
 
 
-class Together(ThreadingHTTPServer):
+class Quiet(HTTPServer):
     request_queue_size = 128
 
+    @override
+    def handle_error(self, request: object, client_address: object) -> None:
+        """A client that hangs up is no news."""
 
-class OneAtATime(HTTPServer):
-    request_queue_size = 128
+
+class Together(ThreadingMixIn, Quiet):
+    daemon_threads = True
+
+
+class OneAtATime(Quiet):
+    pass
 
 
 def main() -> None:
