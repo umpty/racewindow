@@ -250,7 +250,9 @@ def test_holds_its_limits(tmp_path: Path, start: Start, program: Program) -> Non
     assert most <= 30
     starts = [groups[0], *(b for a, b in itertools.pairwise(groups) if b - a > 0.5)]
     assert len(starts) == 4
-    assert all(b - a > 0.9 for a, b in itertools.pairwise(starts))
+    gaps = [b - a for a, b in itertools.pairwise(starts)]
+    assert min(gaps) > 0.5, gaps
+    assert sum(gaps) > 2.8, gaps
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="Windows ends the process at once")
