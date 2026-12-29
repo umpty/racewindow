@@ -116,7 +116,9 @@ def test_the_text_for_people(shop: Served, program: Program) -> None:
     assert "usual repair: " in lines[1]
     assert lines[2].startswith("buy     held        1 round, 20 requests sent within ")
     assert "at least" in lines[2]
-    assert len(lines) == 3
+    assert "409 counted as the refusal of the rule" in lines[3]
+    assert lines[4].strip().startswith("sent alike by all requests")
+    assert len(lines) == 5
 
 
 def test_quiet_leaves_out_only_what_held(shop: Served, program: Program) -> None:
