@@ -4,8 +4,6 @@
 
 Tests in your own pipeline whether an action that may happen once can happen twice when requests arrive together.
 
-Not released yet.
-
 ## Install and update
 
 ```sh
