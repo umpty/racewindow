@@ -8,7 +8,7 @@ from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from decimal import Decimal
 from typing import Protocol
-from urllib.parse import parse_qsl, urlsplit
+from urllib.parse import unquote_plus, urlsplit
 
 from racewindow import expect
 from racewindow.clean import Secrets, clean, plain
@@ -20,11 +20,13 @@ from racewindow.judge import UNCHANGED, Facts, Probe, Result, Round, Span, judge
 from racewindow.plan import FORM_TYPE, HEADER_VALUE, After, Before, Case, Save, Source, Step
 
 TIMES_HEADER = "racewindow-handled"
-IDEMPOTENT = re.compile(r"idempot|request_?id|dedup", re.IGNORECASE)
+IDEMPOTENT = re.compile(r"idempot", re.IGNORECASE)
+IDEMPOTENT_HEADER = re.compile(r"idempot|request-?id|dedup", re.IGNORECASE)
 SENSITIVE = re.compile(
-    r"idempot|request_?id|dedup|token|secret|passw|session|csrf|xsrf|jwt|auth|api_?key|^sid$",
+    r"idempot|token|secret|passw|session|csrf|xsrf|jwt|auth|api_?key|^sid$",
     re.IGNORECASE,
 )
+THE_BODY = "the body"
 PATH = re.compile(r"[!-~]*", re.ASCII)
 OWN_HEADERS = frozenset(
     {"user-agent", "accept", "content-type", "content-length", "cache-control", "host"}
@@ -227,8 +229,14 @@ class Runner:
         self.back_off(exchange.answers)
         steps = [step for step, _ in pairs]
         differences, state = self.look(values)
-        at_most = self.turn_accepted if len(self.case.race) == 1 else None
-        return seen(steps, exchange, differences, unchanged=state == self.start, at_most=at_most)
+        same = len({(one.method, one.path) for one in self.case.race}) == 1
+        return seen(
+            steps,
+            exchange,
+            differences,
+            unchanged=state == self.start,
+            turn=(self.turn_accepted, same),
+        )
 
     def group(self, requests: Sequence[Request]) -> Exchange:
         """Sends a group. The second counts from the moment that the last bytes left."""
@@ -248,9 +256,10 @@ class Runner:
         templates = step_items(pairs[0][0])
         for key, value in found[0].items():
             if all(one.get(key) == value for one in found):
-                if IDEMPOTENT.search(key):
+                is_key = (IDEMPOTENT if key.startswith("value ") else IDEMPOTENT_HEADER).search(key)
+                if is_key:
                     self.facts.key = key
-                elif self.probe_items.get(key) != templates.get(key):
+                elif key not in templates or self.probe_items.get(key) != templates[key]:
                     self.facts.shared.add(key)
         self.alike(pairs, found)
 
@@ -260,7 +269,7 @@ class Runner:
         own = step_items(pairs[0][0], every=True)
         for key, value in every[0].items():
             is_alike = key not in found[0] and all(one.get(key) == value for one in every)
-            if is_alike and self.probe_all.get(key) != own.get(key):
+            if is_alike and (key not in own or self.probe_all.get(key) != own[key]):
                 self.facts.alike.add(key.partition(" ")[2])
         paths = {request.path.partition("?")[0] for _, request in pairs}
         if len(paths) == 1:
@@ -427,37 +436,53 @@ def named(prefix: str, pairs: Iterable[tuple[str, str]], *, every: bool = False)
     }
 
 
+def form_pairs(text: str) -> Iterator[tuple[str, str]]:
+    """The fields of a form or a query. A piece without = is no field."""
+    for part in text.split("&"):
+        if not part:
+            continue
+        name, equals, value = part.partition("=")
+        if equals:
+            yield unquote_plus(name), unquote_plus(value)
+        else:
+            yield THE_BODY, unquote_plus(part)
+
+
+def body_pairs(text: str, kind: str) -> list[tuple[str, str]]:
+    """The fields of a body by what it says that it is. Anything else is only the body."""
+    lower = kind.lower()
+    try:
+        if "json" in lower:
+            return list(flat(json.loads(text)))
+        if lower.partition(";")[0].strip() == FORM_TYPE:
+            return list(form_pairs(text))
+    except ValueError:
+        pass
+    return [(THE_BODY, text)]
+
+
+def kind_of(headers: Iterable[tuple[str, str]]) -> str:
+    return {name.lower(): value for name, value in headers}.get("content-type", "")
+
+
 def sent_items(request: Request, *, every: bool = False) -> dict[str, str]:
     """Everything that this request sends of which sharing it with the others matters."""
     found = items(request.headers)
-    found |= named(
-        "value", parse_qsl(urlsplit(request.path).query, keep_blank_values=True), every=every
-    )
-    kind = {name.lower(): value for name, value in request.headers}.get("content-type", "")
+    found |= named("value", form_pairs(urlsplit(request.path).query), every=every)
     if request.body:
         text = request.body.decode("utf-8", "replace")
-        try:
-            pairs = (
-                list(flat(json.loads(text)))
-                if "json" in kind
-                else parse_qsl(text, keep_blank_values=True)
-            )
-        except ValueError:
-            pairs = []
-        found |= named("value", pairs, every=every)
+        found |= named("value", body_pairs(text, kind_of(request.headers)), every=every)
     return found
 
 
 def step_items(step: Step, *, every: bool = False) -> dict[str, str]:
     """The same, from the file: a value there is a text with names between braces."""
     found = items(step.headers)
-    found |= named(
-        "value", parse_qsl(urlsplit(step.path).query, keep_blank_values=True), every=every
-    )
+    found |= named("value", form_pairs(urlsplit(step.path).query), every=every)
     if isinstance(step.body, Tree):
         found |= named("value", flat(step.body.content), every=every)
     elif step.body is not None:
-        found |= named("value", parse_qsl(step.body, keep_blank_values=True), every=every)
+        found |= named("value", body_pairs(step.body, kind_of(step.headers)), every=every)
     return found
 
 
@@ -467,7 +492,7 @@ def seen(
     differences: tuple[Difference, ...],
     *,
     unchanged: bool = False,
-    at_most: int | None = None,
+    turn: tuple[int, bool] | None = None,
 ) -> Round:
     answers = exchange.answers
     unnamed: list[int] = []
@@ -506,7 +531,8 @@ def seen(
         arrived=max(times)[0] - min(times)[0] if len(times) > 1 else None,
         differences=differences,
         unchanged=unchanged,
-        at_most=at_most,
+        at_most=turn[0] if turn and turn[1] else None,
+        loose=turn[0] if turn and not turn[1] else None,
         unnamed=tuple(unnamed),
         stray=tuple(stray),
     )
