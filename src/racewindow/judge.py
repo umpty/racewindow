@@ -1,7 +1,7 @@
 """Decides what a number of rounds shows. Knows nothing of files or connections."""
 
 from collections import Counter
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
 from statistics import median
@@ -79,6 +79,8 @@ class Round:
     """After the requests the values that after compares were what they were before."""
     at_most: int | None = None
     """How many requests were accepted when they came one after another, if that tells."""
+    loose: int | None = None
+    """The same when different requests race: the order changes it, so it is no verdict."""
     unnamed: tuple[int, ...] = ()
     """Statuses of refusals that nothing in the file calls the rule under test."""
     stray: tuple[int, ...] = ()
@@ -105,6 +107,17 @@ class Round:
         return self.not_treated or self.not_together
 
     @property
+    def kind(self) -> str:
+        """What sort of flaw, without the numbers in its words."""
+        if self.at_most is not None and self.accepted > self.at_most and not self.differences:
+            return "more accepted than one after another"
+        if self.unnamed:
+            return "refusal that nothing names"
+        if self.stray:
+            return "refusal that is no rule"
+        return self.flaw or ""
+
+    @property
     def not_treated(self) -> str | None:
         """Why the action may not have been what answered."""
         if self.unchanged:
@@ -116,7 +129,8 @@ class Round:
         if self.at_most is not None and self.accepted > self.at_most and not self.differences:
             return (
                 f"{self.accepted} requests were accepted, and {self.at_most} when they came one "
-                "after another: look at what a 200 says"
+                "after another: look at what the accepted answers say, or at work that "
+                "goes on after them"
             )
         if self.unnamed:
             return (
@@ -271,7 +285,12 @@ class Facts:
 
 def judge(facts: Facts) -> Result:
     rounds = tuple(facts.rounds)
-    flaws = Counter(one.flaw for one in rounds if one.flaw is not None)
+    texts: dict[str, str] = {}
+    flaws: Counter[str] = Counter()
+    for each in rounds:
+        if each.flaw is not None:
+            flaws[each.kind] += 1
+            texts.setdefault(each.kind, each.flaw)
     evidence, at_once, doubt = shown(facts)
     verdict, reason = Verdict.HELD, ""
     if facts.in_turn or any(one.is_broken for one in rounds):
@@ -280,7 +299,7 @@ def judge(facts: Facts) -> Result:
         verdict, reason = Verdict.ERROR, facts.problem
     elif unclear := next((one for one in rounds if one.is_unclear), None):
         verdict, reason = Verdict.ERROR, unclear.flaw or ""
-    elif untested := facts.obstacle or missing(facts, flaws) or doubt:
+    elif untested := facts.obstacle or missing(facts, flaws, texts) or doubt:
         verdict, reason = Verdict.NOT_TESTED, untested
     return Result(
         name=facts.name,
@@ -296,7 +315,7 @@ def judge(facts: Facts) -> Result:
         refusals=tuple(sorted(facts.refusals)),
         refusal_unseen=bool(facts.refusals) and not facts.refusals & facts.turn_refused,
         alike=tuple(sorted(facts.alike)),
-        skipped=flaws,
+        skipped=Counter({texts[kind]: times for kind, times in flaws.items()}),
     )
 
 
@@ -304,13 +323,13 @@ def hint(reason: str) -> str:
     return next((advice for flaw, advice in HINTS.items() if flaw in reason), "")
 
 
-def missing(facts: Facts, flaws: Counter[str]) -> str:
+def missing(facts: Facts, flaws: Counter[str], texts: Mapping[str, str]) -> str:
     """Why the rounds say too little. Empty when they say enough."""
     if facts.never_accepted:
         return f"{', '.join(facts.never_accepted)} was never accepted"
     if flaws.total() * 2 > len(facts.rounds):
-        [(flaw, times)] = flaws.most_common(1)
-        return f"in {times} of {len(facts.rounds)} rounds {flaw}"
+        [(kind, times)] = flaws.most_common(1)
+        return f"in {times} of {len(facts.rounds)} rounds {texts[kind]}"
     return ""
 
 

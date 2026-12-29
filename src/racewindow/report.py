@@ -64,6 +64,35 @@ def summary(result: Result, secrets: Secrets) -> str:
     return result.reason
 
 
+def held_notes(result: Result) -> list[str]:
+    """What next to held is worth a look, and is no verdict."""
+    found: list[str] = []
+    if result.refusals:
+        named = ", ".join(map(str, result.refusals))
+        found.append(
+            f"{named} counted as the refusal of the rule: a limit in front with the same "
+            "status cannot be told apart"
+        )
+        if result.refusal_unseen:
+            found.append(f"{named} did not come when the requests went one after another")
+    if result.alike:
+        found.append(
+            "sent alike by all requests, and not by the probe: "
+            + clean(", ".join(result.alike))
+            + " (a lock on one of them would not show)"
+        )
+    loose = [one for one in result.rounds if one.loose is not None and one.accepted > one.loose]
+    if loose and not any(one.differences for one in loose):
+        most = max(loose, key=lambda one: one.accepted)
+        found.append(
+            f"{most.accepted} requests were accepted, and {most.loose} when they came one "
+            "after another"
+        )
+    for flaw, times in result.skipped.most_common():
+        found.append(f"{times} of {counted(len(result.rounds), 'round')} not counted: {flaw}")
+    return found
+
+
 def notes(result: Result, secrets: Secrets) -> list[str]:
     """What else there is to know, each on its own line."""
     found: list[str] = []
@@ -79,21 +108,7 @@ def notes(result: Result, secrets: Secrets) -> list[str]:
     if result.hint:
         found.append(result.hint)
     if result.verdict is Verdict.HELD:
-        if result.refusals:
-            named = ", ".join(map(str, result.refusals))
-            found.append(
-                f"{named} counted as the refusal of the rule: a limit in front with the same "
-                "status cannot be told apart"
-            )
-            if result.refusal_unseen:
-                found.append(f"{named} did not come when the requests went one after another")
-        if result.alike:
-            found.append(
-                "sent alike by all requests, and not by the probe: "
-                + clean(", ".join(result.alike))
-            )
-        for flaw, times in result.skipped.most_common():
-            found.append(f"{times} of {counted(len(result.rounds), 'round')} not counted: {flaw}")
+        found += held_notes(result)
     for name, amount in (
         ("answered with a server error", sum(one.failed for one in result.rounds)),
         ("answered with 429, 502, 503 or 504", sum(one.limited for one in result.rounds)),
