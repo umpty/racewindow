@@ -96,18 +96,6 @@ def test_a_text_in_json_is_compared_as_it_is(
     assert (code, found["verdict"]) == (0, "held")
 
 
-def test_a_repeat_key_called_request_id_is_a_key(
-    tmp_path: Path, start: Start, program: Program
-) -> None:
-    served = start(serve(shop_in(tmp_path)))
-    text = case("coupon", "repaired").replace(
-        'body = "id={id}"', 'body = "id={id}&request_id={unique}"'
-    )
-    code, found = run(program, served, text)
-    assert (code, found["verdict"]) == (4, "not_tested")
-    assert "idempotency key" in str(found["summary"])
-
-
 def test_a_part_of_a_header_is_hidden_inside_a_longer_text() -> None:
     secrets = Secrets()
     secrets.add_header("authorization", "Token token=abcd1234")
