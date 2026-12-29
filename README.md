@@ -133,21 +133,9 @@ Without it, `sent within` is the time between the first and the last request lea
 
 The requests are real. When the action pays or mails, let your test environment do that with a stand-in. A local port that is forwarded to another machine looks like this machine.
 
-### Tried on
+### Servers that answer one request at a time
 
-`make frameworks` runs a small shop with a coupon that may be used once, faulty and repaired, in a container for each (20 rounds, 20 requests, 127.0.0.1 only):
-
-| Server | Faulty | Repaired |
-|---|---|---|
-| PHP 8.2 under Apache (prefork), sessions | BROKEN | held |
-| The same, one session for all requests, probe with that session | not tested | |
-| The same, a session for each request | BROKEN | held |
-| `php -S`, which has one process | not tested | |
-| Node 24 | BROKEN | held |
-| Flask under gunicorn, 2 workers of 16 threads | BROKEN | held |
-| Flask development server without threads | not tested | |
-
-With one session for all requests and a probe without that session, the result is `not tested` too: the output says that the racing requests share a cookie that the probe does not use.
+`php -S`, the Flask development server without threads, and PHP sessions when all requests share one session handle requests one after another, so the result is `not tested`. With one session for all requests and a probe without that session, the result is `not tested` too: the output says that the racing requests share a cookie that the probe does not use.
 
 ## Configuration
 
