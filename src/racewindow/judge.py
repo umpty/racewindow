@@ -27,7 +27,8 @@ HINTS = {
     ONE_BY_ONE: "start the application with as many workers or threads as in production, "
     "and give each request a session of its own",
     DOOR: "a lock on it, such as the session file of PHP, would make the requests wait for each "
-    "other and the probe would not show it: give the probe the same, or each request its own",
+    "other and the probe would not show it: let the probe send it under the same name, in a "
+    "header, the query or the body, or give each request its own",
     KEY: "give each request a key of its own, such as {unique}-{n}",
     UNCHANGED_ROUND: "look at what the requests answer: a field may be misspelled, or the "
     "application refuses with a 200 and a message, or the work goes on after the answer: see wait",
@@ -76,6 +77,8 @@ class Round:
     differences: tuple[Difference, ...] = ()
     unchanged: bool = False
     """After the requests the values that after compares were what they were before."""
+    at_most: int | None = None
+    """How many requests were accepted when they came one after another, if that tells."""
     unnamed: tuple[int, ...] = ()
     """Statuses of refusals that nothing in the file calls the rule under test."""
     stray: tuple[int, ...] = ()
@@ -109,6 +112,11 @@ class Round:
         if self.stray:
             return (
                 f"requests were answered {listed(self.stray)}, which no refused in the file names"
+            )
+        if self.at_most is not None and self.accepted > self.at_most and not self.differences:
+            return (
+                f"{self.accepted} requests were accepted, and {self.at_most} when they came one "
+                "after another: look at what a 200 says"
             )
         if self.unnamed:
             return (
@@ -147,6 +155,12 @@ class Result:
     """What to do about a case that was not tested."""
     repair: str | None = None
     skipped: Counter[str] = field(default_factory=Counter)
+    refusals: tuple[int, ...] = ()
+    """The statuses that the file names as the refusal of the rule."""
+    refusal_unseen: bool = False
+    """A named refusal that did not come when the requests went one after another."""
+    alike: tuple[str, ...] = ()
+    """Names of what all racing requests sent alike, and the probe did not."""
 
     @property
     def broken(self) -> int:
@@ -250,6 +264,9 @@ class Facts:
     """What every racing request sends alike, and the probe does not."""
     key: str | None = None
     """The header with an idempotency key that all racing requests share."""
+    refusals: set[int] = field(default_factory=set)
+    turn_refused: set[int] = field(default_factory=set)
+    alike: set[str] = field(default_factory=set)
 
 
 def judge(facts: Facts) -> Result:
@@ -276,6 +293,9 @@ def judge(facts: Facts) -> Result:
         at_once=at_once,
         hint=hint(reason) if verdict is Verdict.NOT_TESTED else "",
         repair=facts.repair if verdict is Verdict.BROKEN else None,
+        refusals=tuple(sorted(facts.refusals)),
+        refusal_unseen=bool(facts.refusals) and not facts.refusals & facts.turn_refused,
+        alike=tuple(sorted(facts.alike)),
         skipped=flaws,
     )
 

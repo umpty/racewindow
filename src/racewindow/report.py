@@ -79,6 +79,19 @@ def notes(result: Result, secrets: Secrets) -> list[str]:
     if result.hint:
         found.append(result.hint)
     if result.verdict is Verdict.HELD:
+        if result.refusals:
+            named = ", ".join(map(str, result.refusals))
+            found.append(
+                f"{named} counted as the refusal of the rule: a limit in front with the same "
+                "status cannot be told apart"
+            )
+            if result.refusal_unseen:
+                found.append(f"{named} did not come when the requests went one after another")
+        if result.alike:
+            found.append(
+                "sent alike by all requests, and not by the probe: "
+                + clean(", ".join(result.alike))
+            )
         for flaw, times in result.skipped.most_common():
             found.append(f"{times} of {counted(len(result.rounds), 'round')} not counted: {flaw}")
     for name, amount in (

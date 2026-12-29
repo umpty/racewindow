@@ -46,6 +46,9 @@ class Secrets:
         for one in values:
             if one and not one.isdecimal():
                 self.add_whole(one)
+                for part in re.split(r"[=:]", one)[1:]:
+                    if part.strip() and not part.strip().isdecimal():
+                        self.add_whole(part.strip())
 
     def add_whole(self, text: str) -> None:
         """This text and nothing of its parts."""

@@ -15,14 +15,15 @@ from racewindow.clean import Secrets, clean, plain
 from racewindow.errors import CaseError
 from racewindow.exchange import Answer, Exchange, Request
 from racewindow.expect import Difference
-from racewindow.fill import NUMBER, UNIQUE, Tree, as_is, fill, in_form, in_path, unique
+from racewindow.fill import NUMBER, UNIQUE, Tree, as_is, fill, in_form, in_path, places, unique
 from racewindow.judge import UNCHANGED, Facts, Probe, Result, Round, Span, judge, most_at_once
 from racewindow.plan import FORM_TYPE, HEADER_VALUE, After, Before, Case, Save, Source, Step
 
 TIMES_HEADER = "racewindow-handled"
-IDEMPOTENT = re.compile(r"idempot", re.IGNORECASE)
+IDEMPOTENT = re.compile(r"idempot|request_?id|dedup", re.IGNORECASE)
 SENSITIVE = re.compile(
-    r"idempot|token|secret|passw|session|csrf|xsrf|jwt|auth|api_?key|^sid$", re.IGNORECASE
+    r"idempot|request_?id|dedup|token|secret|passw|session|csrf|xsrf|jwt|auth|api_?key|^sid$",
+    re.IGNORECASE,
 )
 PATH = re.compile(r"[!-~]*", re.ASCII)
 OWN_HEADERS = frozenset(
@@ -100,10 +101,14 @@ class Runner:
     accepted: set[int] = field(default_factory=set)
     delays: list[float] = field(default_factory=list)
     probe_items: dict[str, str] = field(default_factory=dict)
+    probe_all: dict[str, str] = field(default_factory=dict)
+    probe_places: set[str] = field(default_factory=set)
+    turn_accepted: int = 0
     start: tuple[object, ...] = ()
 
     def __post_init__(self) -> None:
         self.facts = Facts(self.case.name, self.rounds, repair=repair(self.case))
+        self.facts.refusals = {s for one in self.case.race for s in one.refusals or ()}
 
     def run(self) -> Result:
         case, facts = self.case, self.facts
@@ -142,8 +147,10 @@ class Runner:
             self.count(step, answer)
             if step.accepts(answer.status):
                 is_accepted = True
+                self.turn_accepted += 1
             else:
                 refused[answer.status or 0] += 1
+                facts.turn_refused.add(answer.status or 0)
         differences, end = self.look(values)
         again = self.look(self.prepare(), start=True)[1]
         if again != start:
@@ -186,6 +193,8 @@ class Runner:
         if step is None:
             return
         self.probe_items = step_items(step)
+        self.probe_all = step_items(step, every=True)
+        self.probe_places = places(step.path.partition("?")[0])
         self.around.progress(f"{self.case.name}  probe")
         values = self.prepare()
         delay = min(self.delays)
@@ -218,7 +227,8 @@ class Runner:
         self.back_off(exchange.answers)
         steps = [step for step, _ in pairs]
         differences, state = self.look(values)
-        return seen(steps, exchange, differences, unchanged=state == self.start)
+        at_most = self.turn_accepted if len(self.case.race) == 1 else None
+        return seen(steps, exchange, differences, unchanged=state == self.start, at_most=at_most)
 
     def group(self, requests: Sequence[Request]) -> Exchange:
         """Sends a group. The second counts from the moment that the last bytes left."""
@@ -242,6 +252,19 @@ class Runner:
                     self.facts.key = key
                 elif self.probe_items.get(key) != templates.get(key):
                     self.facts.shared.add(key)
+        self.alike(pairs, found)
+
+    def alike(self, pairs: Sequence[tuple[Step, Request]], found: list[dict[str, str]]) -> None:
+        """Names of what all racing requests send alike without the probe: no verdict."""
+        every = [sent_items(request, every=True) for _, request in pairs]
+        own = step_items(pairs[0][0], every=True)
+        for key, value in every[0].items():
+            is_alike = key not in found[0] and all(one.get(key) == value for one in every)
+            if is_alike and self.probe_all.get(key) != own.get(key):
+                self.facts.alike.add(key.partition(" ")[2])
+        paths = {request.path.partition("?")[0] for _, request in pairs}
+        if len(paths) == 1:
+            self.facts.alike |= places(pairs[0][0].path.partition("?")[0]) - self.probe_places
 
     def prepare(self) -> Values:
         """Makes a fresh state. When that fails the state is unknown, and the case ends."""
@@ -392,22 +415,24 @@ def flat(content: object, prefix: str = "") -> Iterator[tuple[str, str]]:
         for index, one in enumerate(content):
             yield from flat(one, f"{prefix}.{index}")
     else:
-        yield prefix, json.dumps(content, default=str)
+        yield prefix, content if isinstance(content, str) else json.dumps(content, default=str)
 
 
-def named(prefix: str, pairs: Iterable[tuple[str, str]]) -> dict[str, str]:
+def named(prefix: str, pairs: Iterable[tuple[str, str]], *, every: bool = False) -> dict[str, str]:
     """What is sent in a query or a body, but only what a lock or a key can hang on."""
     return {
         f"{prefix} {name}": value
         for name, value in pairs
-        if SENSITIVE.search(name.rpartition(".")[2])
+        if every or SENSITIVE.search(name.rpartition(".")[2])
     }
 
 
-def sent_items(request: Request) -> dict[str, str]:
+def sent_items(request: Request, *, every: bool = False) -> dict[str, str]:
     """Everything that this request sends of which sharing it with the others matters."""
     found = items(request.headers)
-    found |= named("value", parse_qsl(urlsplit(request.path).query, keep_blank_values=True))
+    found |= named(
+        "value", parse_qsl(urlsplit(request.path).query, keep_blank_values=True), every=every
+    )
     kind = {name.lower(): value for name, value in request.headers}.get("content-type", "")
     if request.body:
         text = request.body.decode("utf-8", "replace")
@@ -419,18 +444,20 @@ def sent_items(request: Request) -> dict[str, str]:
             )
         except ValueError:
             pairs = []
-        found |= named("value", pairs)
+        found |= named("value", pairs, every=every)
     return found
 
 
-def step_items(step: Step) -> dict[str, str]:
+def step_items(step: Step, *, every: bool = False) -> dict[str, str]:
     """The same, from the file: a value there is a text with names between braces."""
     found = items(step.headers)
-    found |= named("value", parse_qsl(urlsplit(step.path).query, keep_blank_values=True))
+    found |= named(
+        "value", parse_qsl(urlsplit(step.path).query, keep_blank_values=True), every=every
+    )
     if isinstance(step.body, Tree):
-        found |= named("value", flat(step.body.content))
+        found |= named("value", flat(step.body.content), every=every)
     elif step.body is not None:
-        found |= named("value", parse_qsl(step.body, keep_blank_values=True))
+        found |= named("value", parse_qsl(step.body, keep_blank_values=True), every=every)
     return found
 
 
@@ -440,6 +467,7 @@ def seen(
     differences: tuple[Difference, ...],
     *,
     unchanged: bool = False,
+    at_most: int | None = None,
 ) -> Round:
     answers = exchange.answers
     unnamed: list[int] = []
@@ -478,6 +506,7 @@ def seen(
         arrived=max(times)[0] - min(times)[0] if len(times) > 1 else None,
         differences=differences,
         unchanged=unchanged,
+        at_most=at_most,
         unnamed=tuple(unnamed),
         stray=tuple(stray),
     )
